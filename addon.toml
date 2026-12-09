@@ -1,6 +1,6 @@
 id       = "stillpost.graph"
 version  = "0.1.0"
-provides = ["mail.store"]
+provides = ["mail.store", "calendar.store"]
 network  = []
 
 [contributes.account]
@@ -18,4 +18,4 @@ sign-in   = ["browser"]
 authorization-endpoint = "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize"
 token-endpoint         = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
 client-id              = "05d9f99d-cf94-4861-82d3-bec4e1ad5762"
-scopes                 = ["User.Read", "Mail.ReadWrite", "Mail.Send", "offline_access"]
+scopes                 = ["User.Read", "Mail.ReadWrite", "Mail.Send", "Calendars.ReadWrite", "offline_access"]

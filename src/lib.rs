@@ -1,4 +1,4 @@
-//! The Microsoft Graph provider. It serves `mail.store` for Outlook.com accounts from
+//! The Microsoft Graph provider. It serves `mail.store` and `calendar.store` for Outlook.com accounts from
 //! the Graph REST API, compiles to a WebAssembly component (`wasm32-wasip2`) like the
 //! JMAP provider, and reaches Graph only through the core's `http` interface.
 //!
@@ -10,7 +10,9 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-wit_bindgen::generate!({ world: "provider", path: "../../wit" });
+wit_bindgen::generate!({ world: "mail-and-calendar-provider", path: "../../wit" });
+
+mod calendar;
 
 use exports::stillpost::mail::account::{self, SignedIn};
 use exports::stillpost::mail::store::{self, Account, Changes, Error, Role, States};
@@ -57,7 +59,7 @@ impl account::Guest for Graph {
                 .or(me.display_name)
                 .unwrap_or_default(),
             server: base.to_owned(),
-            contracts: vec!["mail.store".to_owned()],
+            contracts: vec!["mail.store".to_owned(), "calendar.store".to_owned()],
         })
     }
 }

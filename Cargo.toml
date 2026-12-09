@@ -1,6 +1,6 @@
 [package]
 name = "stillpost-graph-provider"
-description = "The Microsoft Graph provider: a WebAssembly component serving Outlook.com mail"
+description = "The Microsoft Graph provider: a WebAssembly component serving Outlook.com mail and calendars"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,7 +10,7 @@ repository.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
-jiff = { version = "1.1.0", default-features = false, features = ["std"] }
+jiff = { version = "1.1.0", default-features = false, features = ["std", "tzdb-bundle-always"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 wit-bindgen = "0.64.0"
