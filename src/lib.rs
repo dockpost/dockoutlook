@@ -27,12 +27,12 @@ const ROUND: usize = 500;
 const MESSAGE_FIELDS: &str = "id,conversationId,parentFolderId,isRead,isDraft,flag,from,\
                               toRecipients,subject,receivedDateTime,bodyPreview,hasAttachments";
 
-/// Graph's well-known folder names, by role.
+/// Graph's well-known folder names, by role, in the order folders are listed.
 const ROLES: [(&str, Role); 6] = [
     ("inbox", Role::Inbox),
-    ("archive", Role::Archive),
     ("drafts", Role::Drafts),
     ("sentitems", Role::Sent),
+    ("archive", Role::Archive),
     ("junkemail", Role::Junk),
     ("deleteditems", Role::Trash),
 ];
@@ -88,11 +88,11 @@ impl store::Guest for Graph {
                         .parent_folder_id
                         .clone()
                         .filter(|parent| ids.contains(parent.as_str())),
-                    role: roles
-                        .iter()
-                        .find(|(id, _)| *id == f.id)
-                        .map(|(_, role)| *role),
-                    sort_order: 0,
+                    role: role_of(&roles, &f.id),
+                    // Graph has no folder order: folders with a role first, the rest by name.
+                    sort_order: role_of(&roles, &f.id).map_or(ROLES.len() as u32, |role| {
+                        ROLES.iter().position(|(_, r)| *r == role).unwrap_or(0) as u32
+                    }),
                     total: f.total_item_count,
                     unread: f.unread_item_count,
                 })
@@ -316,6 +316,13 @@ fn folders(base: &str) -> Result<Vec<Folder>, Error> {
             None => return Ok(folders),
         }
     }
+}
+
+fn role_of(roles: &[(String, Role)], folder: &str) -> Option<Role> {
+    roles
+        .iter()
+        .find(|(id, _)| id == folder)
+        .map(|(_, role)| *role)
 }
 
 /// The IDs of the well-known folders the account has, in one batch request.
