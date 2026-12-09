@@ -1,0 +1,562 @@
+//! The Microsoft Graph provider. It serves `mail.store` for Outlook.com accounts from
+//! the Graph REST API, compiles to a WebAssembly component (`wasm32-wasip2`) like the
+//! JMAP provider, and reaches Graph only through the core's `http` interface.
+//!
+//! The account's `server` is the API root, such as `https://graph.microsoft.com/v1.0`.
+
+use std::collections::{BTreeMap, HashSet};
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+wit_bindgen::generate!({ world: "provider", path: "../../wit" });
+
+use exports::stillpost::mail::account::{self, SignedIn};
+use exports::stillpost::mail::store::{self, Account, Changes, Error, Role, States};
+use stillpost::mail::http;
+
+struct Graph;
+
+/// How far back the first sync of a folder reaches.
+const INITIAL_DAYS: i64 = 90;
+
+/// Changed emails gathered before a sync round ends; the core asks for the rest.
+const ROUND: usize = 500;
+
+const MESSAGE_FIELDS: &str = "id,conversationId,parentFolderId,isRead,isDraft,flag,from,\
+                              toRecipients,subject,receivedDateTime,bodyPreview,hasAttachments";
+
+/// Graph's well-known folder names, by role.
+const ROLES: [(&str, Role); 6] = [
+    ("inbox", Role::Inbox),
+    ("archive", Role::Archive),
+    ("drafts", Role::Drafts),
+    ("sentitems", Role::Sent),
+    ("junkemail", Role::Junk),
+    ("deleteditems", Role::Trash),
+];
+
+impl account::Guest for Graph {
+    fn sign_in(server: String) -> Result<SignedIn, account::Error> {
+        let base = server.trim_end_matches('/');
+        let me: Me = get(&format!(
+            "{base}/me?$select=id,displayName,mail,userPrincipalName"
+        ))
+        .map_err(|error| match error {
+            Error::Unauthorized => account::Error::Unauthorized,
+            Error::NotPermitted(reason) => account::Error::NotPermitted(reason),
+            Error::Unreachable(reason) => account::Error::Unreachable(reason),
+            Error::Failed(reason) => account::Error::Failed(reason),
+        })?;
+        Ok(SignedIn {
+            remote_id: me.id,
+            name: me
+                .mail
+                .or(me.user_principal_name)
+                .or(me.display_name)
+                .unwrap_or_default(),
+            server: base.to_owned(),
+            contracts: vec!["mail.store".to_owned()],
+        })
+    }
+}
+
+impl store::Guest for Graph {
+    /// Lists every folder, then follows each folder's message delta from where the last
+    /// round stopped. The emails state maps folder IDs to their next delta link.
+    fn sync(account: Account, states: States) -> Result<Changes, Error> {
+        let base = account.server.as_str();
+        let folders = folders(base)?;
+        let roles = roles(base)?;
+        let ids: HashSet<&str> = folders.iter().map(|f| f.id.as_str()).collect();
+        let mut links: BTreeMap<String, String> = states
+            .emails
+            .as_deref()
+            .and_then(|state| serde_json::from_str(state).ok())
+            .unwrap_or_default();
+        links.retain(|folder, _| ids.contains(folder.as_str()));
+
+        let mut changes = Changes {
+            mailboxes_complete: true,
+            mailboxes: folders
+                .iter()
+                .map(|f| store::Mailbox {
+                    id: f.id.clone(),
+                    name: f.display_name.clone(),
+                    parent: f
+                        .parent_folder_id
+                        .clone()
+                        .filter(|parent| ids.contains(parent.as_str())),
+                    role: roles
+                        .iter()
+                        .find(|(id, _)| *id == f.id)
+                        .map(|(_, role)| *role),
+                    sort_order: 0,
+                    total: f.total_item_count,
+                    unread: f.unread_item_count,
+                })
+                .collect(),
+            removed_mailboxes: Vec::new(),
+            emails_reset: states.emails.is_none(),
+            emails: Vec::new(),
+            removed_emails: Vec::new(),
+            states: States {
+                mailboxes: None,
+                emails: None,
+            },
+            more: false,
+        };
+        'folders: for folder in &folders {
+            let mut url = links
+                .get(&folder.id)
+                .cloned()
+                .unwrap_or_else(|| first_delta(base, &folder.id));
+            loop {
+                if changes.emails.len() + changes.removed_emails.len() >= ROUND {
+                    links.insert(folder.id.clone(), url);
+                    changes.more = true;
+                    break 'folders;
+                }
+                let reply = call(http::Method::Get, &url, None)?;
+                // The delta link expired: start the folder over.
+                if reply.status == 410 {
+                    url = first_delta(base, &folder.id);
+                    continue;
+                }
+                let page: Page<Message> = parse(&ok(reply)?)?;
+                for message in page.value {
+                    if message.removed.is_some() {
+                        changes.removed_emails.push(message.id);
+                    } else {
+                        changes.emails.push(message.into_email()?);
+                    }
+                }
+                match (page.next, page.delta) {
+                    (Some(next), _) => url = next,
+                    (None, Some(delta)) => {
+                        links.insert(folder.id.clone(), delta);
+                        break;
+                    }
+                    (None, None) => return Err(failed("a delta page without a next link")),
+                }
+            }
+        }
+        changes.states.emails = Some(serde_json::to_string(&links).map_err(failed)?);
+        Ok(changes)
+    }
+
+    fn body(account: Account, email: String) -> Result<Option<store::MessageBody>, Error> {
+        let url = message_url(&account, &email) + "?$select=body";
+        let reply = call(http::Method::Get, &url, None)?;
+        if reply.status == 404 {
+            return Ok(None);
+        }
+        let message: WithBody = parse(&ok(reply)?)?;
+        let content = Some(message.body.content);
+        Ok(Some(if message.body.content_type == "html" {
+            store::MessageBody {
+                html: content,
+                text: None,
+            }
+        } else {
+            store::MessageBody {
+                html: None,
+                text: content,
+            }
+        }))
+    }
+
+    /// Flags first: moving gives the message a new ID.
+    fn update(account: Account, email: String, update: store::EmailUpdate) -> Result<(), Error> {
+        let url = message_url(&account, &email);
+        let mut patch = serde_json::Map::new();
+        if let Some(seen) = update.seen {
+            patch.insert("isRead".into(), seen.into());
+        }
+        if let Some(flagged) = update.flagged {
+            let status = if flagged { "flagged" } else { "notFlagged" };
+            patch.insert("flag".into(), json!({ "flagStatus": status }));
+        }
+        if !patch.is_empty() {
+            ok(call(http::Method::Patch, &url, Some(patch.into()))?)?;
+        }
+        if let Some(mailboxes) = update.mailboxes {
+            let [folder] = mailboxes.as_slice() else {
+                return Err(Error::Failed(
+                    "an Outlook message is in exactly one folder".to_owned(),
+                ));
+            };
+            let target = json!({ "destinationId": folder });
+            ok(call(http::Method::Post, &(url + "/move"), Some(target))?)?;
+        }
+        Ok(())
+    }
+
+    fn save_draft(account: Account, message: store::Outgoing) -> Result<String, Error> {
+        let id = create_draft(&account, &message)?;
+        discard(&account, message.draft.as_deref())?;
+        Ok(id)
+    }
+
+    /// A message with this Message-ID that is no longer a draft went out on an earlier
+    /// attempt; a draft other than the one being replaced is that attempt's, unsent.
+    fn submit(account: Account, message: store::Outgoing) -> Result<(), Error> {
+        let found: Page<Found> = get(&format!(
+            "{}/me/messages?$select=id,isDraft&$filter=internetMessageId%20eq%20'{}'",
+            account.server,
+            encode(&format!("<{}>", message.message_id).replace('\'', "''"))
+        ))?;
+        if found.value.iter().any(|m| !m.is_draft) {
+            return Ok(());
+        }
+        let earlier = found
+            .value
+            .into_iter()
+            .find(|m| Some(&m.id) != message.draft.as_ref());
+        let id = match earlier {
+            Some(earlier) => earlier.id,
+            None => create_draft(&account, &message)?,
+        };
+        let url = message_url(&account, &id) + "/send";
+        ok(call(http::Method::Post, &url, None)?)?;
+        // ponytail: Graph sends asynchronously, so a retry within seconds may still find
+        // the draft and send it again; check the Sent folder too if that ever happens.
+        discard(&account, message.draft.as_deref())
+    }
+
+    fn remove(account: Account, email: String) -> Result<(), Error> {
+        discard(&account, Some(&email))
+    }
+
+    fn push_url(_account: Account) -> Result<Option<String>, Error> {
+        Ok(None)
+    }
+
+    fn is_change(_account: Account, _event: String, _data: String) -> bool {
+        false
+    }
+}
+
+export!(Graph);
+
+/// Saves `message` as a new draft and returns its ID. A reply starts from Graph's own
+/// reply draft, which carries `In-Reply-To` and `References`.
+fn create_draft(account: &Account, message: &store::Outgoing) -> Result<String, Error> {
+    // ponytail: always sends as the signed-in user; `from` matters once shared mailboxes do.
+    let recipients = |list: &[store::Address]| -> Value {
+        list.iter()
+            .map(|a| json!({ "emailAddress": { "name": a.name, "address": a.email } }))
+            .collect()
+    };
+    let fields = json!({
+        "subject": message.subject,
+        "body": { "contentType": "text", "content": message.text },
+        "toRecipients": recipients(&message.to),
+        "ccRecipients": recipients(&message.cc),
+        "bccRecipients": recipients(&message.bcc),
+        "internetMessageId": format!("<{}>", message.message_id),
+    });
+    if let Some(original) = &message.reply_to_email {
+        let url = message_url(account, original) + "/createReply";
+        let reply = call(http::Method::Post, &url, Some(json!({})))?;
+        // A reply to a message deleted meanwhile is saved as a new message.
+        if reply.status != 404 {
+            let created: Created = parse(&ok(reply)?)?;
+            let url = message_url(account, &created.id);
+            ok(call(http::Method::Patch, &url, Some(fields))?)?;
+            return Ok(created.id);
+        }
+    }
+    let url = format!("{}/me/messages", account.server);
+    let created: Created = parse(&ok(call(http::Method::Post, &url, Some(fields))?)?)?;
+    Ok(created.id)
+}
+
+/// Deletes a message for good; one that is already gone is no error.
+fn discard(account: &Account, email: Option<&str>) -> Result<(), Error> {
+    let Some(email) = email else {
+        return Ok(());
+    };
+    let url = message_url(account, email) + "/permanentDelete";
+    let reply = call(http::Method::Post, &url, None)?;
+    if reply.status != 404 {
+        ok(reply)?;
+    }
+    Ok(())
+}
+
+fn message_url(account: &Account, email: &str) -> String {
+    format!("{}/me/messages/{}", account.server, encode(email))
+}
+
+/// The newest messages of a folder, as the start of its delta.
+fn first_delta(base: &str, folder: &str) -> String {
+    let since = jiff::Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_hours(24 * INITIAL_DAYS))
+        .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+        .round(jiff::Unit::Second)
+        .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    format!(
+        "{base}/me/mailFolders/{}/messages/delta?$select={MESSAGE_FIELDS}\
+         &$filter=receivedDateTime%20ge%20{since}&$orderby=receivedDateTime%20desc",
+        encode(folder)
+    )
+}
+
+/// Every folder, child folders included: the first round of a folder delta lists them all.
+fn folders(base: &str) -> Result<Vec<Folder>, Error> {
+    let mut url = format!("{base}/me/mailFolders/delta");
+    let mut folders = Vec::new();
+    loop {
+        let page: Page<Folder> = get(&url)?;
+        folders.extend(page.value);
+        match page.next {
+            Some(next) => url = next,
+            None => return Ok(folders),
+        }
+    }
+}
+
+/// The IDs of the well-known folders the account has, in one batch request.
+fn roles(base: &str) -> Result<Vec<(String, Role)>, Error> {
+    #[derive(Deserialize)]
+    struct Batch {
+        responses: Vec<Answer>,
+    }
+    #[derive(Deserialize)]
+    struct Answer {
+        id: String,
+        status: u16,
+        #[serde(default)]
+        body: Value,
+    }
+    let requests: Vec<Value> = ROLES
+        .iter()
+        .map(|(name, _)| {
+            json!({ "id": name, "method": "GET", "url": format!("/me/mailFolders/{name}?$select=id") })
+        })
+        .collect();
+    let reply = call(
+        http::Method::Post,
+        &format!("{base}/$batch"),
+        Some(json!({ "requests": requests })),
+    )?;
+    let batch: Batch = parse(&ok(reply)?)?;
+    Ok(batch
+        .responses
+        .into_iter()
+        .filter(|answer| answer.status == 200)
+        .filter_map(|answer| {
+            let role = ROLES.iter().find(|(name, _)| *name == answer.id)?.1;
+            Some((answer.body["id"].as_str()?.to_owned(), role))
+        })
+        .collect())
+}
+
+struct Reply {
+    status: u16,
+    body: String,
+}
+
+fn call(method: http::Method, url: &str, body: Option<Value>) -> Result<Reply, Error> {
+    let request = http::Request {
+        method,
+        url: url.to_owned(),
+        body: body.map(|b| b.to_string()),
+    };
+    let response = http::send(&request).map_err(|error| match error {
+        http::Error::NotPermitted(reason) => Error::NotPermitted(reason),
+        http::Error::Failed(reason) => Error::Unreachable(reason),
+    })?;
+    Ok(Reply {
+        status: response.status,
+        body: response.body,
+    })
+}
+
+/// The body of a successful reply, or the error Graph's answer stands for.
+fn ok(reply: Reply) -> Result<String, Error> {
+    match reply.status {
+        200..=299 => Ok(reply.body),
+        401 | 403 => Err(Error::Unauthorized),
+        status @ (429 | 500..) => Err(Error::Unreachable(format!(
+            "the server answered HTTP {status}"
+        ))),
+        status => {
+            let error: Value = serde_json::from_str(&reply.body).unwrap_or_default();
+            let reason = error["error"]["message"]
+                .as_str()
+                .unwrap_or("no reason given");
+            Err(Error::Failed(format!(
+                "the server answered HTTP {status}: {reason}"
+            )))
+        }
+    }
+}
+
+fn get<T: DeserializeOwned>(url: &str) -> Result<T, Error> {
+    parse(&ok(call(http::Method::Get, url, None)?)?)
+}
+
+fn parse<T: DeserializeOwned>(body: &str) -> Result<T, Error> {
+    serde_json::from_str(body).map_err(failed)
+}
+
+fn failed(error: impl std::fmt::Display) -> Error {
+    Error::Failed(format!("unexpected server response: {error}"))
+}
+
+/// Percent-encodes everything but unreserved characters, for paths and query values.
+fn encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct Page<T> {
+    value: Vec<T>,
+    #[serde(rename = "@odata.nextLink")]
+    next: Option<String>,
+    #[serde(rename = "@odata.deltaLink")]
+    delta: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Me {
+    id: String,
+    display_name: Option<String>,
+    mail: Option<String>,
+    user_principal_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Folder {
+    id: String,
+    #[serde(default)]
+    display_name: String,
+    parent_folder_id: Option<String>,
+    #[serde(default)]
+    total_item_count: u64,
+    #[serde(default)]
+    unread_item_count: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Message {
+    id: String,
+    #[serde(rename = "@removed")]
+    removed: Option<Value>,
+    conversation_id: Option<String>,
+    parent_folder_id: Option<String>,
+    is_read: Option<bool>,
+    is_draft: Option<bool>,
+    flag: Option<Flag>,
+    from: Option<Recipient>,
+    #[serde(default)]
+    to_recipients: Vec<Recipient>,
+    subject: Option<String>,
+    received_date_time: Option<String>,
+    body_preview: Option<String>,
+    has_attachments: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Flag {
+    flag_status: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Recipient {
+    email_address: Address,
+}
+
+#[derive(Deserialize)]
+struct Address {
+    name: Option<String>,
+    address: Option<String>,
+}
+
+impl Recipient {
+    fn into_address(self) -> Option<store::Address> {
+        let Address { name, address } = self.email_address;
+        Some(store::Address {
+            name: name.filter(|n| !n.is_empty()),
+            email: address?,
+        })
+    }
+}
+
+impl Message {
+    fn into_email(self) -> Result<store::Email, Error> {
+        let received_at = match &self.received_date_time {
+            Some(time) => time.parse::<jiff::Timestamp>().map_err(failed)?,
+            None => jiff::Timestamp::UNIX_EPOCH,
+        };
+        Ok(store::Email {
+            thread: self.conversation_id.unwrap_or_else(|| self.id.clone()),
+            id: self.id,
+            mailboxes: self.parent_folder_id.into_iter().collect(),
+            flags: store::Flags {
+                seen: self.is_read.unwrap_or(false),
+                flagged: self.flag.is_some_and(|f| f.flag_status == "flagged"),
+                // Graph's v1.0 API does not say whether a message was answered.
+                answered: false,
+                draft: self.is_draft.unwrap_or(false),
+            },
+            from: self
+                .from
+                .and_then(Recipient::into_address)
+                .into_iter()
+                .collect(),
+            to: self
+                .to_recipients
+                .into_iter()
+                .filter_map(Recipient::into_address)
+                .collect(),
+            subject: self.subject.unwrap_or_default(),
+            received_at: received_at.as_millisecond(),
+            preview: self.body_preview.unwrap_or_default(),
+            // Graph's v1.0 API does not report a message's size.
+            size: 0,
+            has_attachment: self.has_attachments.unwrap_or(false),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct Created {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Found {
+    id: String,
+    is_draft: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WithBody {
+    body: Body,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Body {
+    content_type: String,
+    content: String,
+}

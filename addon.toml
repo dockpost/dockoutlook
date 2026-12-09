@@ -1,0 +1,7 @@
+id       = "stillpost.graph"
+version  = "0.1.0"
+provides = ["mail.store"]
+network  = []
+
+[contributes.account]
+sign-in = ["browser"]
