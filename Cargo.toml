@@ -1,6 +1,6 @@
 [package]
 name = "stillpost-graph-provider"
-description = "The Microsoft Graph provider: a WebAssembly component serving Outlook.com mail and calendars"
+description = "The Microsoft Graph provider: a WebAssembly component serving Outlook.com mail, calendars and tasks"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
