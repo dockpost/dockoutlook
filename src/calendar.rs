@@ -7,11 +7,11 @@ use jiff::tz::TimeZone;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::exports::stillpost::mail::calendar_store::{
-    self as cal, Account, Changes, Details, Error, Scope, Window,
+use crate::exports::stillpost::provider::calendar_store::{
+    self as cal, Account, Changes, Details, Error, Scope,
 };
-use crate::exports::stillpost::mail::store;
 use crate::{Created, Graph, Page, http};
+use crate::{call, failed, get, ok, parse};
 
 const EVENT_FIELDS: &str =
     "id,subject,bodyPreview,location,start,end,isAllDay,showAs,seriesMasterId,type";
@@ -19,7 +19,7 @@ const EVENT_FIELDS: &str =
 impl cal::Guest for Graph {
     /// Fetches every calendar's occurrences in the window each time.
     // ponytail: no calendarView delta yet; add it when full syncs of large calendars get slow.
-    fn sync(account: Account, _state: Option<String>, window: Window) -> Result<Changes, Error> {
+    fn sync(account: Account, _state: Option<String>, window: cal::Span) -> Result<Changes, Error> {
         let base = account.server.as_str();
         let calendars: Vec<OutlookCalendar> = pages(&format!(
             "{base}/me/calendars?$select=id,name,hexColor,isDefaultCalendar,canEdit"
@@ -353,33 +353,4 @@ fn with_millis(time: &cal::Time, start: i64, end: i64) -> Option<cal::Time> {
             })
         }
     })
-}
-
-fn call(method: http::Method, url: &str, body: Option<Value>) -> Result<crate::Reply, Error> {
-    crate::call(method, url, body).map_err(from_store)
-}
-
-fn ok(reply: crate::Reply) -> Result<String, Error> {
-    crate::ok(reply).map_err(from_store)
-}
-
-fn get<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, Error> {
-    crate::get(url).map_err(from_store)
-}
-
-fn parse<T: serde::de::DeserializeOwned>(body: &str) -> Result<T, Error> {
-    crate::parse(body).map_err(from_store)
-}
-
-fn failed(error: impl std::fmt::Display) -> Error {
-    from_store(crate::failed(error))
-}
-
-fn from_store(error: store::Error) -> Error {
-    match error {
-        store::Error::Unauthorized => Error::Unauthorized,
-        store::Error::NotPermitted(url) => Error::NotPermitted(url),
-        store::Error::Unreachable(reason) => Error::Unreachable(reason),
-        store::Error::Failed(reason) => Error::Failed(reason),
-    }
 }

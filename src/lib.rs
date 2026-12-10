@@ -15,9 +15,11 @@ wit_bindgen::generate!({ world: "groupware-provider", path: "../../wit" });
 mod calendar;
 mod tasks;
 
-use exports::stillpost::mail::account::{self, SignedIn};
-use exports::stillpost::mail::store::{self, Account, Changes, Error, Role, States};
-use stillpost::mail::http;
+use exports::stillpost::provider::account::{self, SignedIn};
+use exports::stillpost::provider::mail_store::{
+    self as store, Account, Changes, Error, Role, States,
+};
+use stillpost::provider::http;
 
 struct Graph;
 

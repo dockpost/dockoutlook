@@ -7,11 +7,11 @@ use jiff::civil::DateTime;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::exports::stillpost::mail::store;
-use crate::exports::stillpost::mail::tasks_store::{
+use crate::exports::stillpost::provider::tasks_store::{
     self as tasks, Account, Changes, Details, Error,
 };
 use crate::{Created, Graph, Page, http};
+use crate::{call, failed, get, ok, parse};
 
 /// Changed tasks gathered before a sync round ends; the core asks for the rest.
 const ROUND: usize = 500;
@@ -209,35 +209,6 @@ impl TodoTask {
             done: self.status.as_deref() == Some("completed"),
             important: self.importance.as_deref() == Some("high"),
         }
-    }
-}
-
-fn call(method: http::Method, url: &str, body: Option<Value>) -> Result<crate::Reply, Error> {
-    crate::call(method, url, body).map_err(from_store)
-}
-
-fn ok(reply: crate::Reply) -> Result<String, Error> {
-    crate::ok(reply).map_err(from_store)
-}
-
-fn get<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, Error> {
-    crate::get(url).map_err(from_store)
-}
-
-fn parse<T: serde::de::DeserializeOwned>(body: &str) -> Result<T, Error> {
-    crate::parse(body).map_err(from_store)
-}
-
-fn failed(error: impl std::fmt::Display) -> Error {
-    from_store(crate::failed(error))
-}
-
-fn from_store(error: store::Error) -> Error {
-    match error {
-        store::Error::Unauthorized => Error::Unauthorized,
-        store::Error::NotPermitted(url) => Error::NotPermitted(url),
-        store::Error::Unreachable(reason) => Error::Unreachable(reason),
-        store::Error::Failed(reason) => Error::Failed(reason),
     }
 }
 
