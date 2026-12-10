@@ -377,6 +377,7 @@ fn call(method: http::Method, url: &str, body: Option<Value>) -> Result<Reply, E
     let request = http::Request {
         method,
         url: url.to_owned(),
+        headers: Vec::new(),
         body: body.map(|b| b.to_string()),
     };
     let response = http::send(&request).map_err(|error| match error {
