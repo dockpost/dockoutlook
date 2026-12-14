@@ -1,4 +1,4 @@
-package dockpost:provider@1.0.0;
+package dockpost:provider@1.1.0;
 
 /// HTTP on an add-on's behalf, provided by the core. The core allows only the
 /// origin of the account being served, with its credentials attached, and the
@@ -202,7 +202,7 @@ interface mail-store {
         flagged: option<bool>,
     }
 
-    /// A message to save as a draft or to send. Text only for now.
+    /// A message to save as a draft or to send. Its HTML body, if any, goes through `mail-html`.
     record outgoing {
         /// Without angle brackets. Sending is idempotent by it: a retry never sends twice.
         message-id: string,
@@ -243,6 +243,21 @@ interface mail-store {
 
     /// Whether a server-sent event means the account has changes to sync.
     is-change: func(account: account, event: string, data: string) -> bool;
+}
+
+/// Implemented by mail providers that send HTML. Since 1.1. The core passes a message with
+/// an HTML body here, sanitized, and every other message to `mail-store`.
+interface mail-html {
+    use types.{account, error};
+    use mail-store.{outgoing};
+
+    /// `save-draft` of `mail-store`, with `html` as the body and `message.text` as its
+    /// plain-text alternative.
+    save-draft: func(account: account, message: outgoing, html: string) -> result<string, error>;
+
+    /// `submit` of `mail-store`, with `html` as the body and `message.text` as its
+    /// plain-text alternative.
+    submit: func(account: account, message: outgoing, html: string) -> result<_, error>;
 }
 
 /// Implemented by calendar providers. They serve occurrences, expanded by the server, within
@@ -423,6 +438,12 @@ world account-provider {
 world mail-provider {
     include account-provider;
     export mail-store;
+}
+
+/// A provider add-on that serves mail and sends HTML. Since 1.1.
+world mail-html-provider {
+    include mail-provider;
+    export mail-html;
 }
 
 /// A provider add-on that serves calendars.
