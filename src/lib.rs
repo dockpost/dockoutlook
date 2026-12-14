@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-wit_bindgen::generate!({ world: "groupware-provider", path: "../../wit" });
+wit_bindgen::generate!({ world: "groupware-provider", path: "wit" });
 
 mod calendar;
 mod tasks;
