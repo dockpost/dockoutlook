@@ -10,7 +10,18 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-wit_bindgen::generate!({ world: "groupware-provider", path: "wit" });
+wit_bindgen::generate!({
+    inline: "
+        package dockpost:graph;
+        world graph {
+            include dockpost:provider/groupware-provider@1.1.0;
+            export dockpost:provider/mail-html@1.1.0;
+        }
+    ",
+    path: "wit",
+    world: "dockpost:graph/graph",
+    generate_all,
+});
 
 mod calendar;
 mod tasks;
@@ -201,35 +212,11 @@ impl store::Guest for Graph {
     }
 
     fn save_draft(account: Account, message: store::Outgoing) -> Result<String, Error> {
-        let id = create_draft(&account, &message)?;
-        discard(&account, message.draft.as_deref())?;
-        Ok(id)
+        save_draft(&account, &message, None)
     }
 
-    /// A message with this Message-ID that is no longer a draft went out on an earlier
-    /// attempt; a draft other than the one being replaced is that attempt's, unsent.
     fn submit(account: Account, message: store::Outgoing) -> Result<(), Error> {
-        let found: Page<Found> = get(&format!(
-            "{}/me/messages?$select=id,isDraft&$filter=internetMessageId%20eq%20'{}'",
-            account.server,
-            encode(&format!("<{}>", message.message_id).replace('\'', "''"))
-        ))?;
-        if found.value.iter().any(|m| !m.is_draft) {
-            return Ok(());
-        }
-        let earlier = found
-            .value
-            .into_iter()
-            .find(|m| Some(&m.id) != message.draft.as_ref());
-        let id = match earlier {
-            Some(earlier) => earlier.id,
-            None => create_draft(&account, &message)?,
-        };
-        let url = message_url(&account, &id) + "/send";
-        ok(call(http::Method::Post, &url, None)?)?;
-        // ponytail: Graph sends asynchronously, so a retry within seconds may still find
-        // the draft and send it again; check the Sent folder too if that ever happens.
-        discard(&account, message.draft.as_deref())
+        submit(&account, &message, None)
     }
 
     fn remove(account: Account, email: String) -> Result<(), Error> {
@@ -245,11 +232,67 @@ impl store::Guest for Graph {
     }
 }
 
+impl exports::dockpost::provider::mail_html::Guest for Graph {
+    fn save_draft(
+        account: Account,
+        message: store::Outgoing,
+        html: String,
+    ) -> Result<String, Error> {
+        save_draft(&account, &message, Some(&html))
+    }
+
+    fn submit(account: Account, message: store::Outgoing, html: String) -> Result<(), Error> {
+        submit(&account, &message, Some(&html))
+    }
+}
+
 export!(Graph);
 
+/// Saves `message` as a draft, replacing the one it was, and returns its ID.
+fn save_draft(
+    account: &Account,
+    message: &store::Outgoing,
+    html: Option<&str>,
+) -> Result<String, Error> {
+    let id = create_draft(account, message, html)?;
+    discard(account, message.draft.as_deref())?;
+    Ok(id)
+}
+
+/// A message with this Message-ID that is no longer a draft went out on an earlier
+/// attempt; a draft other than the one being replaced is that attempt's, unsent.
+fn submit(account: &Account, message: &store::Outgoing, html: Option<&str>) -> Result<(), Error> {
+    let found: Page<Found> = get(&format!(
+        "{}/me/messages?$select=id,isDraft&$filter=internetMessageId%20eq%20'{}'",
+        account.server,
+        encode(&format!("<{}>", message.message_id).replace('\'', "''"))
+    ))?;
+    if found.value.iter().any(|m| !m.is_draft) {
+        return Ok(());
+    }
+    let earlier = found
+        .value
+        .into_iter()
+        .find(|m| Some(&m.id) != message.draft.as_ref());
+    let id = match earlier {
+        Some(earlier) => earlier.id,
+        None => create_draft(account, message, html)?,
+    };
+    let url = message_url(account, &id) + "/send";
+    ok(call(http::Method::Post, &url, None)?)?;
+    // ponytail: Graph sends asynchronously, so a retry within seconds may still find
+    // the draft and send it again; check the Sent folder too if that ever happens.
+    discard(account, message.draft.as_deref())
+}
+
 /// Saves `message` as a new draft and returns its ID. A reply starts from Graph's own
-/// reply draft, which carries `In-Reply-To` and `References`.
-fn create_draft(account: &Account, message: &store::Outgoing) -> Result<String, Error> {
+/// reply draft, which carries `In-Reply-To` and `References`. Graph keeps one body: for HTML
+/// it derives the text itself.
+fn create_draft(
+    account: &Account,
+    message: &store::Outgoing,
+    html: Option<&str>,
+) -> Result<String, Error> {
     // ponytail: always sends as the signed-in user; `from` matters once shared mailboxes do.
     let recipients = |list: &[store::Address]| -> Value {
         list.iter()
@@ -258,7 +301,10 @@ fn create_draft(account: &Account, message: &store::Outgoing) -> Result<String, 
     };
     let fields = json!({
         "subject": message.subject,
-        "body": { "contentType": "text", "content": message.text },
+        "body": match html {
+            Some(html) => json!({ "contentType": "html", "content": html }),
+            None => json!({ "contentType": "text", "content": message.text }),
+        },
         "toRecipients": recipients(&message.to),
         "ccRecipients": recipients(&message.cc),
         "bccRecipients": recipients(&message.bcc),
