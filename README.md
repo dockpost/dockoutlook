@@ -34,6 +34,9 @@ tests take it instead, from a checkout of Dockpost next to this one:
 DOCKPOST_LOCAL_ADDONS=../dockoutlook/dist npm run tauri dev   # in ../dockpost
 ```
 
+CI runs Dockpost's core tests, which cover Graph against a fake server, with the component
+built here the same way, from Dockpost's `main` (job `Dockpost core tests`).
+
 ## Releasing
 
 1. Set `version` in `addon.toml` and commit it.

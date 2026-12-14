@@ -35,6 +35,43 @@ jobs:
       - name: Build the component
         run: scripts/dist.sh
 
+  core:
+    name: Dockpost core tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Dockpost's core tests, which cover Graph against a fake server, run with this component.
+      - name: Check out Dockpost
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dockpost/dockpost
+          path: dockpost
+
+      - name: Install the toolchains from rust-toolchain.toml
+        run: rustup toolchain install && (cd dockpost && rustup toolchain install)
+
+      - name: Cache cargo builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            dockpost -> target
+
+      - name: Build the component
+        run: scripts/dist.sh
+
+      - name: Give Dockpost this component in place of the released one
+        run: node dockpost/scripts/build-addons.js
+        env:
+          DOCKPOST_LOCAL_ADDONS: ${{ github.workspace }}/dist
+
+      - name: Run Dockpost's core tests
+        working-directory: dockpost
+        run: cargo test --locked -p dockpost-core
+
   deny:
     name: Dependency audit
     runs-on: ubuntu-latest
