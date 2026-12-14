@@ -14,8 +14,9 @@ wit_bindgen::generate!({
     inline: "
         package dockpost:graph;
         world graph {
-            include dockpost:provider/groupware-provider@1.1.0;
-            export dockpost:provider/mail-html@1.1.0;
+            include dockpost:provider/groupware-provider@1.2.0;
+            export dockpost:provider/mail-html@1.2.0;
+            export dockpost:provider/mail-attachments@1.2.0;
         }
     ",
     path: "wit",
@@ -337,6 +338,54 @@ fn discard(account: &Account, email: Option<&str>) -> Result<(), Error> {
         ok(reply)?;
     }
     Ok(())
+}
+
+impl exports::dockpost::provider::mail_attachments::Guest for Graph {
+    /// File attachments only: attached messages and links to cloud files have no bytes to
+    /// download.
+    fn attachments(
+        account: Account,
+        email: String,
+    ) -> Result<Vec<exports::dockpost::provider::mail_attachments::Attachment>, Error> {
+        let url = message_url(&account, &email) + "/attachments";
+        let reply = call(
+            http::Method::Get,
+            &(url.clone() + "?$select=id,name,contentType,size"),
+            None,
+        )?;
+        if reply.status == 404 {
+            return Ok(Vec::new());
+        }
+        let page: Page<GraphAttachment> = parse(&ok(reply)?)?;
+        Ok(page
+            .value
+            .into_iter()
+            .filter(|a| a.kind == "#microsoft.graph.fileAttachment")
+            .map(
+                |a| exports::dockpost::provider::mail_attachments::Attachment {
+                    url: format!("{url}/{}/$value", encode(&a.id)),
+                    id: a.id,
+                    name: a.name,
+                    media_type: a
+                        .content_type
+                        .unwrap_or_else(|| "application/octet-stream".to_owned()),
+                    size: a.size,
+                },
+            )
+            .collect())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphAttachment {
+    #[serde(rename = "@odata.type")]
+    kind: String,
+    id: String,
+    name: Option<String>,
+    content_type: Option<String>,
+    #[serde(default)]
+    size: u64,
 }
 
 fn message_url(account: &Account, email: &str) -> String {
