@@ -1,0 +1,9 @@
+[extend]
+useDefault = true
+
+# Minisign public keys (add-on authors' and the project's) are meant to be published: in the
+# registry index, in addon.toml and in the code. Secret keys look nothing like this.
+[[allowlists]]
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+regexes = ['''^RW[A-Za-z0-9+/]{54}$''']

@@ -1,10 +1,10 @@
 [package]
 name = "dockpost-graph-provider"
-description = "The Microsoft Graph provider: a WebAssembly component serving Outlook.com mail, calendars and tasks"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
+description = "Dockpost's Microsoft Graph provider: a WebAssembly component serving Outlook.com mail, calendars and tasks"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+repository = "https://github.com/dockpost/dockoutlook"
 publish = false
 
 [lib]

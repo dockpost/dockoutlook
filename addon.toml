@@ -14,7 +14,8 @@ domains   = [
 server    = "https://graph.microsoft.com/v1.0"
 sign-in   = ["browser"]
 
-# The app registration Dockpost uses for personal Microsoft accounts; see docs/outlook.md.
+# The app registration Dockpost uses for personal Microsoft accounts; see docs/outlook.md in
+# https://github.com/dockpost/dockpost.
 [contributes.account.oauth]
 authorization-endpoint = "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize"
 token-endpoint         = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"

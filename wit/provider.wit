@@ -1,0 +1,450 @@
+package dockpost:provider@1.0.0;
+
+/// HTTP on an add-on's behalf, provided by the core. The core allows only the
+/// origin of the account being served, with its credentials attached, and the
+/// hosts in the add-on's manifest, without them. Only HTTPS, except on loopback.
+interface http {
+    variant method {
+        get,
+        post,
+        put,
+        patch,
+        delete,
+        /// Any other method, such as `PROPFIND` or `REPORT`.
+        other(string),
+    }
+
+    record request {
+        method: method,
+        url: string,
+        /// Headers to send, such as `content-type`, `depth` or `if-match`. The core sets
+        /// `authorization`, `cookie` and the connection's headers itself and refuses them here.
+        headers: list<tuple<string, string>>,
+        /// A text body: JSON unless `headers` name another `content-type`.
+        body: option<string>,
+    }
+
+    record response {
+        status: u16,
+        /// The headers, names in lowercase, such as `location` or `etag`.
+        headers: list<tuple<string, string>>,
+        body: string,
+    }
+
+    variant error {
+        /// The request is outside what this add-on may do: its URL, or the size of the answer.
+        not-permitted(string),
+        /// The request did not complete.
+        failed(string),
+    }
+
+    /// Redirects are returned, not followed. The core renews expired tokens itself.
+    send: func(request: request) -> result<response, error>;
+}
+
+/// The add-on's own SQLite database, provided by the core. It holds only the add-on's
+/// tables: no other database, no pragmas, at most 100 MiB, five seconds per statement.
+interface database {
+    variant value {
+        null,
+        integer(s64),
+        real(f64),
+        text(string),
+        blob(list<u8>),
+    }
+
+    record rows {
+        columns: list<string>,
+        rows: list<list<value>>,
+    }
+
+    /// Runs one statement and returns how many rows it changed.
+    execute: func(sql: string, params: list<value>) -> result<u64, string>;
+
+    /// Runs one statement and returns its rows, at most 10,000 of them.
+    query: func(sql: string, params: list<value>) -> result<rows, string>;
+}
+
+/// Implemented by every provider: whom a sign-in belongs to and what it offers.
+interface account {
+    record signed-in {
+        /// The provider's own id for the account, such as a JMAP account id.
+        remote-id: string,
+        /// A name for people, such as the address.
+        name: string,
+        /// The URL to serve the account from, on the origin signed in at.
+        server: string,
+        /// The contracts it offers, such as `mail.store`.
+        contracts: list<string>,
+    }
+
+    variant error {
+        /// The server rejected the credentials.
+        unauthorized,
+        /// The server sent the sign-in to another origin, such as a login page in front of it.
+        redirected(string),
+        /// The provider tried to reach a URL it may not.
+        not-permitted(string),
+        /// The server could not be reached or failed; the same call may succeed later.
+        unreachable(string),
+        /// The server answered, but not as this provider expects.
+        failed(string),
+    }
+
+    /// Checks fresh credentials at `server`, the address the user signed in at. The core
+    /// adds them to requests to its origin.
+    sign-in: func(server: string) -> result<signed-in, error>;
+}
+
+/// What every store's calls share: the account they serve, and how they fail.
+interface types {
+    record account {
+        /// The provider's own id for the account, such as a JMAP account id.
+        remote-id: string,
+        /// The URL the account was signed in at.
+        server: string,
+    }
+
+    variant error {
+        /// The server rejected the account's credentials.
+        unauthorized,
+        /// The provider tried to reach a URL it may not.
+        not-permitted(string),
+        /// The server could not be reached or failed; the same call may succeed later.
+        unreachable(string),
+        /// The server refused the call; repeating it will not help.
+        failed(string),
+    }
+}
+
+/// Implemented by mail providers: they turn a backend into the core's mail model.
+interface mail-store {
+    use types.{account, error};
+
+    enum role {
+        inbox,
+        archive,
+        drafts,
+        sent,
+        junk,
+        trash,
+    }
+
+    record mailbox {
+        id: string,
+        name: string,
+        parent: option<string>,
+        role: option<role>,
+        sort-order: u32,
+        total: u64,
+        unread: u64,
+    }
+
+    record address {
+        name: option<string>,
+        email: string,
+    }
+
+    record %flags {
+        seen: bool,
+        flagged: bool,
+        answered: bool,
+        draft: bool,
+    }
+
+    record email {
+        id: string,
+        thread: string,
+        mailboxes: list<string>,
+        %flags: %flags,
+        %from: list<address>,
+        to: list<address>,
+        subject: string,
+        /// Milliseconds since the Unix epoch.
+        received-at: s64,
+        preview: string,
+        size: u64,
+        has-attachment: bool,
+    }
+
+    /// The provider's own sync states, stored by the core between syncs.
+    /// `none` asks for everything from scratch.
+    record states {
+        mailboxes: option<string>,
+        emails: option<string>,
+    }
+
+    record changes {
+        /// `mailboxes` is the complete set: the core drops every other cached mailbox.
+        mailboxes-complete: bool,
+        mailboxes: list<mailbox>,
+        removed-mailboxes: list<string>,
+        /// The core drops every cached email before applying `emails`.
+        emails-reset: bool,
+        emails: list<email>,
+        removed-emails: list<string>,
+        states: states,
+        /// More changes are waiting: the core calls `sync` again with `states`.
+        more: bool,
+    }
+
+    /// What a message shows: its HTML, its plain text, or both. Not yet sanitized.
+    record message-body {
+        html: option<string>,
+        text: option<string>,
+    }
+
+    /// Changes to one email; `none` leaves a property as it is.
+    record email-update {
+        /// The mailboxes the email is in afterwards: moving replaces the whole set.
+        mailboxes: option<list<string>>,
+        seen: option<bool>,
+        flagged: option<bool>,
+    }
+
+    /// A message to save as a draft or to send. Text only for now.
+    record outgoing {
+        /// Without angle brackets. Sending is idempotent by it: a retry never sends twice.
+        message-id: string,
+        /// `none` sends from the account's first identity.
+        %from: option<address>,
+        to: list<address>,
+        cc: list<address>,
+        bcc: list<address>,
+        subject: string,
+        text: string,
+        /// The email this one answers, for its `In-Reply-To` and `References`.
+        reply-to-email: option<string>,
+        /// The server draft this message replaces; removed once it is saved or sent.
+        draft: option<string>,
+    }
+
+    /// One round of changes since `states`.
+    sync: func(account: account, states: states) -> result<changes, error>;
+
+    /// The body of one email, or `none` if the server no longer has it.
+    body: func(account: account, email: string) -> result<option<message-body>, error>;
+
+    /// Changes one email on the server.
+    update: func(account: account, email: string, update: email-update) -> result<_, error>;
+
+    /// Saves a draft and returns its email ID. A missing `draft` to replace is not an
+    /// error: another device changed it, and both versions stay.
+    save-draft: func(account: account, message: outgoing) -> result<string, error>;
+
+    /// Sends a message, unless one with its `message-id` was already sent.
+    submit: func(account: account, message: outgoing) -> result<_, error>;
+
+    /// Removes an email for good, such as a discarded draft. A missing email is not an error.
+    remove: func(account: account, email: string) -> result<_, error>;
+
+    /// A server-sent events URL that announces changes, if the server has one.
+    push-url: func(account: account) -> result<option<string>, error>;
+
+    /// Whether a server-sent event means the account has changes to sync.
+    is-change: func(account: account, event: string, data: string) -> bool;
+}
+
+/// Implemented by calendar providers. They serve occurrences, expanded by the server, within
+/// a window the core names (ADR 5): views never see recurrence rules.
+interface calendar-store {
+    use types.{account, error};
+
+    record calendar {
+        id: string,
+        name: string,
+        /// A CSS colour such as `#3555e0`, if the server has one.
+        color: option<string>,
+        /// Where new events go unless the user picks another calendar.
+        is-default: bool,
+        read-only: bool,
+    }
+
+    /// Dates, ISO 8601 such as `2026-12-24`: from `start` up to, not including, `end`.
+    record days {
+        start: string,
+        end: string,
+    }
+
+    /// Milliseconds since the Unix epoch, `end` not included.
+    record span {
+        start: s64,
+        end: s64,
+    }
+
+    variant time {
+        all-day(days),
+        timed(span),
+    }
+
+    /// One occurrence: a single event, or one instance of a series.
+    record event {
+        id: string,
+        calendar: string,
+        /// The series this occurrence belongs to.
+        series: option<string>,
+        title: string,
+        location: string,
+        description: string,
+        time: time,
+        /// The IANA time zone it was planned in, such as `Europe/Berlin`.
+        time-zone: option<string>,
+        /// Whether it blocks the time for free/busy lookups.
+        busy: bool,
+    }
+
+    record changes {
+        /// The complete set of calendars: the core drops every other cached one.
+        calendars: list<calendar>,
+        /// The core drops every cached event before applying `events`.
+        events-reset: bool,
+        events: list<event>,
+        removed-events: list<string>,
+        /// The provider's own sync state, stored by the core; `none` starts over.
+        state: option<string>,
+        /// More changes are waiting: the core calls `sync` again with `state`.
+        more: bool,
+    }
+
+    enum frequency {
+        daily,
+        weekly,
+        monthly,
+        yearly,
+    }
+
+    record recurrence {
+        frequency: frequency,
+        /// Every `interval` days, weeks, months or years; at least 1.
+        interval: u32,
+        /// The last date it may fall on, ISO 8601.
+        until: option<string>,
+        count: option<u32>,
+    }
+
+    record details {
+        calendar: string,
+        title: string,
+        location: string,
+        description: string,
+        time: time,
+        time-zone: option<string>,
+        busy: bool,
+        /// Only when creating, or changing a whole series; `none` keeps the series' rule.
+        recurrence: option<recurrence>,
+    }
+
+    enum scope {
+        occurrence,
+        series,
+    }
+
+    /// One round of changes within `window` since `state`. A state from another window
+    /// starts over.
+    sync: func(account: account, state: option<string>, window: span) -> result<changes, error>;
+
+    /// Creates an event and returns its ID.
+    create: func(account: account, event: details) -> result<string, error>;
+
+    /// Changes one occurrence, or the whole series it belongs to.
+    update: func(account: account, event: string, details: details, scope: scope) -> result<_, error>;
+
+    /// Removes one occurrence, or the whole series. A missing event is not an error.
+    remove: func(account: account, event: string, scope: scope) -> result<_, error>;
+}
+
+/// Implemented by task providers.
+interface tasks-store {
+    use types.{account, error};
+
+    record task-list {
+        id: string,
+        name: string,
+        /// Where new tasks go unless the user picks another list.
+        is-default: bool,
+    }
+
+    record task {
+        id: string,
+        list-id: string,
+        title: string,
+        notes: string,
+        /// The day it is due, ISO 8601 such as `2026-12-24`.
+        due: option<string>,
+        done: bool,
+        important: bool,
+    }
+
+    record changes {
+        /// The complete set of lists: the core drops every other cached one and its tasks.
+        lists: list<task-list>,
+        /// The core drops every cached task before applying `tasks`.
+        tasks-reset: bool,
+        tasks: list<task>,
+        removed-tasks: list<string>,
+        /// The provider's own sync state, stored by the core; `none` starts over.
+        state: option<string>,
+        /// More changes are waiting: the core calls `sync` again with `state`.
+        more: bool,
+    }
+
+    record details {
+        list-id: string,
+        title: string,
+        notes: string,
+        due: option<string>,
+        done: bool,
+        important: bool,
+        /// The user's IANA time zone, for servers that keep a due day as a moment.
+        time-zone: option<string>,
+    }
+
+    /// One round of changes since `state`.
+    sync: func(account: account, state: option<string>) -> result<changes, error>;
+
+    /// Creates a task in `details.list-id` and returns its ID.
+    create: func(account: account, task: details) -> result<string, error>;
+
+    /// Changes a task; it stays in its list.
+    update: func(account: account, list-id: string, task: string, details: details) -> result<_, error>;
+
+    /// Removes a task. A missing task is not an error.
+    remove: func(account: account, list-id: string, task: string) -> result<_, error>;
+}
+
+/// A provider add-on: it signs accounts in and serves the contracts they offer.
+world account-provider {
+    import http;
+    import database;
+    export account;
+}
+
+/// A provider add-on that serves mail.
+world mail-provider {
+    include account-provider;
+    export mail-store;
+}
+
+/// A provider add-on that serves calendars.
+world calendar-provider {
+    include account-provider;
+    export calendar-store;
+}
+
+/// A provider add-on that serves mail and calendars.
+world mail-and-calendar-provider {
+    include mail-provider;
+    export calendar-store;
+}
+
+/// A provider add-on that serves tasks.
+world tasks-provider {
+    include account-provider;
+    export tasks-store;
+}
+
+/// A provider add-on that serves mail, calendars and tasks.
+world groupware-provider {
+    include mail-and-calendar-provider;
+    export tasks-store;
+}
