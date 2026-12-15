@@ -1,5 +1,5 @@
 id       = "dockpost.graph"
-version  = "0.2.0"
+version  = "0.3.0"
 key      = "RWRtZuvlVrvlvGNoqGd7gfbGBwNwriiML3CuRaXeGEVFcNRLtU1bTzUP"
 provides = ["mail.store", "calendar.store", "tasks.store"]
 network  = []

@@ -1,4 +1,4 @@
-package dockpost:provider@1.1.0;
+package dockpost:provider@1.2.0;
 
 /// HTTP on an add-on's behalf, provided by the core. The core allows only the
 /// origin of the account being served, with its credentials attached, and the
@@ -260,6 +260,27 @@ interface mail-html {
     submit: func(account: account, message: outgoing, html: string) -> result<_, error>;
 }
 
+/// Implemented by mail providers that serve attachments. Since 1.2. The core downloads an
+/// attachment itself from the `url` the provider names, with the account's credentials.
+interface mail-attachments {
+    use types.{account, error};
+
+    record attachment {
+        /// The provider's own id for the attachment, unique within its email.
+        id: string,
+        /// The file name the sender gave, if any.
+        name: option<string>,
+        /// Such as `application/pdf`.
+        media-type: string,
+        size: u64,
+        /// Where the core downloads it, on the account's origin.
+        url: string,
+    }
+
+    /// The attachments of one email: empty if it has none or the server no longer has it.
+    attachments: func(account: account, email: string) -> result<list<attachment>, error>;
+}
+
 /// Implemented by calendar providers. They serve occurrences, expanded by the server, within
 /// a window the core names (ADR 5): views never see recurrence rules.
 interface calendar-store {
@@ -444,6 +465,12 @@ world mail-provider {
 world mail-html-provider {
     include mail-provider;
     export mail-html;
+}
+
+/// A provider add-on that serves mail and its attachments. Since 1.2.
+world mail-attachments-provider {
+    include mail-provider;
+    export mail-attachments;
 }
 
 /// A provider add-on that serves calendars.
