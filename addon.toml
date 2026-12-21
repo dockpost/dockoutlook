@@ -1,8 +1,9 @@
 id       = "dockpost.graph"
-version  = "0.3.0"
+version  = "0.4.0"
 key      = "RWRtZuvlVrvlvGNoqGd7gfbGBwNwriiML3CuRaXeGEVFcNRLtU1bTzUP"
 provides = ["mail.store", "calendar.store", "tasks.store"]
-network  = []
+# Where Graph has large attachments uploaded: the first as documented, the second for Outlook.com accounts.
+network  = ["outlook.office.com", "outlook.office365.com"]
 
 [contributes.account]
 discovery = ["domains"]
