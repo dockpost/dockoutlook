@@ -6,17 +6,18 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 wit_bindgen::generate!({
     inline: "
         package dockpost:graph;
         world graph {
-            include dockpost:provider/groupware-provider@1.2.0;
-            export dockpost:provider/mail-html@1.2.0;
-            export dockpost:provider/mail-attachments@1.2.0;
+            include dockpost:provider/groupware-provider@1.3.0;
+            export dockpost:provider/mail-html@1.3.0;
+            export dockpost:provider/mail-attachments@1.3.0;
+            export dockpost:provider/mail-files@1.3.0;
         }
     ",
     path: "wit",
@@ -29,6 +30,7 @@ mod tasks;
 
 use dockpost::provider::http;
 use exports::dockpost::provider::account::{self, SignedIn};
+use exports::dockpost::provider::mail_files as files;
 use exports::dockpost::provider::mail_store::{
     self as store, Account, Changes, Error, Role, States,
 };
@@ -263,27 +265,191 @@ fn save_draft(
 /// A message with this Message-ID that is no longer a draft went out on an earlier
 /// attempt; a draft other than the one being replaced is that attempt's, unsent.
 fn submit(account: &Account, message: &store::Outgoing, html: Option<&str>) -> Result<(), Error> {
+    let Some(unsent) = unsent(account, message)? else {
+        return Ok(());
+    };
+    let id = match unsent.into_iter().next() {
+        Some(earlier) => earlier,
+        None => create_draft(account, message, html)?,
+    };
+    send(account, message, &id)
+}
+
+/// The drafts earlier attempts to send this message left, or `None` if it is out.
+fn unsent(account: &Account, message: &store::Outgoing) -> Result<Option<Vec<String>>, Error> {
     let found: Page<Found> = get(&format!(
         "{}/me/messages?$select=id,isDraft&$filter=internetMessageId%20eq%20'{}'",
         account.server,
         encode(&format!("<{}>", message.message_id).replace('\'', "''"))
     ))?;
     if found.value.iter().any(|m| !m.is_draft) {
-        return Ok(());
+        return Ok(None);
     }
-    let earlier = found
-        .value
-        .into_iter()
-        .find(|m| Some(&m.id) != message.draft.as_ref());
-    let id = match earlier {
-        Some(earlier) => earlier.id,
-        None => create_draft(account, message, html)?,
-    };
-    let url = message_url(account, &id) + "/send";
+    let ids = found.value.into_iter().map(|m| m.id);
+    Ok(Some(
+        ids.filter(|id| Some(id) != message.draft.as_ref())
+            .collect(),
+    ))
+}
+
+/// Sends the draft `id`, then removes the one `message` was saved as.
+fn send(account: &Account, message: &store::Outgoing, id: &str) -> Result<(), Error> {
+    let url = message_url(account, id) + "/send";
     ok(call(http::Method::Post, &url, None)?)?;
     // ponytail: Graph sends asynchronously, so a retry within seconds may still find
     // the draft and send it again; check the Sent folder too if that ever happens.
     discard(account, message.draft.as_deref())
+}
+
+/// Files from this size on go through an upload session, which takes no smaller ones.
+const SESSION_FROM: u64 = 3_000_000;
+/// Graph wants less than 4 MB at a time.
+const CHUNK: u64 = 3 << 20;
+
+/// How far a submission with files is, kept between its uploads.
+#[derive(Debug, Serialize, Deserialize)]
+struct Progress {
+    /// The draft the files are attached to.
+    draft: String,
+    /// Files attached so far.
+    done: usize,
+    /// The upload session of the next file, if it needs one, and the bytes it has.
+    session: Option<String>,
+    uploaded: u64,
+}
+
+impl files::Guest for Graph {
+    /// Saves the message as a draft, attaches the files one by one, then sends it.
+    fn submit(
+        account: Account,
+        message: store::Outgoing,
+        html: Option<String>,
+        files: Vec<files::File>,
+        answer: Option<files::Answer>,
+    ) -> Result<files::Step, Error> {
+        let mut progress = match answer {
+            Some(answer) => advance(answer, &files)?,
+            None => {
+                let Some(unsent) = unsent(&account, &message)? else {
+                    return Ok(files::Step::Sent);
+                };
+                // They may lack files.
+                for draft in &unsent {
+                    discard(&account, Some(draft))?;
+                }
+                Progress {
+                    draft: create_draft(&account, &message, html.as_deref())?,
+                    done: 0,
+                    session: None,
+                    uploaded: 0,
+                }
+            }
+        };
+        let Some(file) = files.get(progress.done) else {
+            send(&account, &message, &progress.draft)?;
+            return Ok(files::Step::Sent);
+        };
+        let url = message_url(&account, &progress.draft) + "/attachments";
+        if file.size >= SESSION_FROM && progress.session.is_none() {
+            progress.session = Some(start_session(&url, file)?);
+        }
+        next_upload(&progress, file, url).map(files::Step::Upload)
+    }
+}
+
+/// Opens an upload session for a large file and returns the URL its bytes go to.
+fn start_session(attachments: &str, file: &files::File) -> Result<String, Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Session {
+        upload_url: String,
+    }
+    let item = json!({ "AttachmentItem": {
+        "attachmentType": "file",
+        "name": file.name,
+        "size": file.size,
+        "contentType": file.media_type,
+    } });
+    let url = format!("{attachments}/createUploadSession");
+    let session: Session = parse(&ok(call(http::Method::Post, &url, Some(item))?)?)?;
+    Ok(session.upload_url)
+}
+
+/// The next bytes of `file`: all of it, or a part for its upload session.
+fn next_upload(
+    progress: &Progress,
+    file: &files::File,
+    attachments: String,
+) -> Result<files::Upload, Error> {
+    let index = progress.done as u32;
+    let state = serde_json::to_string(progress).map_err(failed)?;
+    let Some(session) = &progress.session else {
+        let fields = json!({
+            "@odata.type": "#microsoft.graph.fileAttachment",
+            "name": file.name,
+            "contentType": file.media_type,
+        })
+        .to_string();
+        let open = fields.trim_end_matches('}');
+        return Ok(files::Upload {
+            method: "POST".to_owned(),
+            url: attachments,
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: vec![
+                files::Part::Text(format!("{open},\"contentBytes\":\"")),
+                files::Part::Base64(files::Range {
+                    index,
+                    start: 0,
+                    end: file.size,
+                }),
+                files::Part::Text("\"}".to_owned()),
+            ],
+            state,
+        });
+    };
+    let (start, end) = (progress.uploaded, chunk_end(progress.uploaded, file.size));
+    Ok(files::Upload {
+        method: "PUT".to_owned(),
+        url: session.clone(),
+        headers: vec![(
+            "content-range".to_owned(),
+            format!("bytes {start}-{}/{}", end - 1, file.size),
+        )],
+        body: vec![files::Part::Bytes(files::Range { index, start, end })],
+        state,
+    })
+}
+
+fn chunk_end(start: u64, size: u64) -> u64 {
+    (start + CHUNK).min(size)
+}
+
+/// The progress after an upload the server took.
+fn advance(answer: files::Answer, files: &[files::File]) -> Result<Progress, Error> {
+    let mut progress: Progress = serde_json::from_str(&answer.state).map_err(failed)?;
+    let status = answer.status;
+    // The session's URL is its own credential: a refusal says it ended, not the sign-in.
+    if progress.session.is_some() && matches!(status, 401 | 403 | 404 | 410) {
+        return Err(Error::Unreachable("the upload session ended".to_owned()));
+    }
+    ok(Reply {
+        status,
+        body: answer.body,
+    })?;
+    if progress.session.is_some() {
+        let size = files.get(progress.done).map_or(0, |f| f.size);
+        progress.uploaded = chunk_end(progress.uploaded, size);
+        if progress.uploaded < size {
+            return Ok(progress);
+        }
+        if status != 201 {
+            return Err(failed("the last part of a file did not complete it"));
+        }
+    }
+    progress.done += 1;
+    progress.session = None;
+    progress.uploaded = 0;
+    Ok(progress)
 }
 
 /// Saves `message` as a new draft and returns its ID. A reply starts from Graph's own
