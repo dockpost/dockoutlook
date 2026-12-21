@@ -43,6 +43,13 @@ const INITIAL_DAYS: i64 = 90;
 /// Changed emails gathered before a sync round ends; the core asks for the rest.
 const ROUND: usize = 500;
 
+/// Starts the emails state. A state without it is from before changed messages were completed
+/// (version 0.4.0): the first sync then replaces the emails that lost their subject and date.
+const STATE_VERSION: &str = "2:";
+
+/// Messages fetched in one batch: Graph serves four requests per mailbox at a time.
+const BATCH: usize = 4;
+
 const MESSAGE_FIELDS: &str = "id,conversationId,parentFolderId,isRead,isDraft,flag,from,\
                               toRecipients,subject,receivedDateTime,bodyPreview,hasAttachments";
 
@@ -91,11 +98,13 @@ impl store::Guest for Graph {
         let folders = folders(base)?;
         let roles = roles(base)?;
         let ids: HashSet<&str> = folders.iter().map(|f| f.id.as_str()).collect();
-        let mut links: BTreeMap<String, String> = states
+        let known: Option<BTreeMap<String, String>> = states
             .emails
             .as_deref()
-            .and_then(|state| serde_json::from_str(state).ok())
-            .unwrap_or_default();
+            .and_then(|state| state.strip_prefix(STATE_VERSION))
+            .and_then(|state| serde_json::from_str(state).ok());
+        let reset = known.is_none();
+        let mut links = known.unwrap_or_default();
         links.retain(|folder, _| ids.contains(folder.as_str()));
 
         let mut changes = Changes {
@@ -119,7 +128,7 @@ impl store::Guest for Graph {
                 })
                 .collect(),
             removed_mailboxes: Vec::new(),
-            emails_reset: states.emails.is_none(),
+            emails_reset: reset,
             emails: Vec::new(),
             removed_emails: Vec::new(),
             states: States {
@@ -128,13 +137,14 @@ impl store::Guest for Graph {
             },
             more: false,
         };
+        let mut partial = Vec::new();
         'folders: for folder in &folders {
             let mut url = links
                 .get(&folder.id)
                 .cloned()
                 .unwrap_or_else(|| first_delta(base, &folder.id));
             loop {
-                if changes.emails.len() + changes.removed_emails.len() >= ROUND {
+                if changes.emails.len() + changes.removed_emails.len() + partial.len() >= ROUND {
                     links.insert(folder.id.clone(), url);
                     changes.more = true;
                     break 'folders;
@@ -149,6 +159,8 @@ impl store::Guest for Graph {
                 for message in page.value {
                     if message.removed.is_some() {
                         changes.removed_emails.push(message.id);
+                    } else if message.received_date_time.is_none() {
+                        partial.push(message.id);
                     } else {
                         changes.emails.push(message.into_email()?);
                     }
@@ -163,7 +175,9 @@ impl store::Guest for Graph {
                 }
             }
         }
-        changes.states.emails = Some(serde_json::to_string(&links).map_err(failed)?);
+        complete(base, &partial, &mut changes)?;
+        let links = serde_json::to_string(&links).map_err(failed)?;
+        changes.states.emails = Some(format!("{STATE_VERSION}{links}"));
         Ok(changes)
     }
 
@@ -558,6 +572,30 @@ fn message_url(account: &Account, email: &str) -> String {
     format!("{}/me/messages/{}", account.server, encode(email))
 }
 
+/// Fetches messages a delta names with only what changed, such as `isRead`.
+fn complete(base: &str, ids: &[String], changes: &mut Changes) -> Result<(), Error> {
+    for ids in ids.chunks(BATCH) {
+        let paths = ids.iter().enumerate().map(|(i, id)| {
+            let path = format!("/me/messages/{}?$select={MESSAGE_FIELDS}", encode(id));
+            (i.to_string(), path)
+        });
+        for answer in batch(base, paths)? {
+            let id = answer.id.parse::<usize>().ok().and_then(|i| ids.get(i));
+            let id = id.ok_or_else(|| failed("an answer to no request"))?;
+            if answer.status == 404 {
+                changes.removed_emails.push(id.clone());
+                continue;
+            }
+            let body = ok(Reply {
+                status: answer.status,
+                body: answer.body.to_string(),
+            })?;
+            changes.emails.push(parse::<Message>(&body)?.into_email()?);
+        }
+    }
+    Ok(())
+}
+
 /// The newest messages of a folder, as the start of its delta.
 fn first_delta(base: &str, folder: &str) -> String {
     let since = jiff::Timestamp::now()
@@ -595,31 +633,13 @@ fn role_of(roles: &[(String, Role)], folder: &str) -> Option<Role> {
 
 /// The IDs of the well-known folders the account has, in one batch request.
 fn roles(base: &str) -> Result<Vec<(String, Role)>, Error> {
-    #[derive(Deserialize)]
-    struct Batch {
-        responses: Vec<Answer>,
-    }
-    #[derive(Deserialize)]
-    struct Answer {
-        id: String,
-        status: u16,
-        #[serde(default)]
-        body: Value,
-    }
-    let requests: Vec<Value> = ROLES
-        .iter()
-        .map(|(name, _)| {
-            json!({ "id": name, "method": "GET", "url": format!("/me/mailFolders/{name}?$select=id") })
-        })
-        .collect();
-    let reply = call(
-        http::Method::Post,
-        &format!("{base}/$batch"),
-        Some(json!({ "requests": requests })),
-    )?;
-    let batch: Batch = parse(&ok(reply)?)?;
-    Ok(batch
-        .responses
+    let paths = ROLES.iter().map(|(name, _)| {
+        (
+            (*name).to_owned(),
+            format!("/me/mailFolders/{name}?$select=id"),
+        )
+    });
+    Ok(batch(base, paths)?
         .into_iter()
         .filter(|answer| answer.status == 200)
         .filter_map(|answer| {
@@ -627,6 +647,35 @@ fn roles(base: &str) -> Result<Vec<(String, Role)>, Error> {
             Some((answer.body["id"].as_str()?.to_owned(), role))
         })
         .collect())
+}
+
+/// One answer of a batch; `id` is the one its request had.
+#[derive(Deserialize)]
+struct BatchAnswer {
+    id: String,
+    status: u16,
+    #[serde(default)]
+    body: Value,
+}
+
+/// GETs paths in one batch request, each with an ID its answer comes back with.
+fn batch(
+    base: &str,
+    paths: impl Iterator<Item = (String, String)>,
+) -> Result<Vec<BatchAnswer>, Error> {
+    #[derive(Deserialize)]
+    struct Batch {
+        responses: Vec<BatchAnswer>,
+    }
+    let requests: Vec<Value> = paths
+        .map(|(id, url)| json!({ "id": id, "method": "GET", "url": url }))
+        .collect();
+    let reply = call(
+        http::Method::Post,
+        &format!("{base}/$batch"),
+        Some(json!({ "requests": requests })),
+    )?;
+    Ok(parse::<Batch>(&ok(reply)?)?.responses)
 }
 
 struct Reply {
