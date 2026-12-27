@@ -14,10 +14,11 @@ wit_bindgen::generate!({
     inline: "
         package dockpost:graph;
         world graph {
-            include dockpost:provider/groupware-provider@1.3.0;
-            export dockpost:provider/mail-html@1.3.0;
-            export dockpost:provider/mail-attachments@1.3.0;
-            export dockpost:provider/mail-files@1.3.0;
+            include dockpost:provider/groupware-provider@1.4.0;
+            export dockpost:provider/mail-html@1.4.0;
+            export dockpost:provider/mail-attachments@1.4.0;
+            export dockpost:provider/mail-files@1.4.0;
+            export dockpost:provider/mail-recipients@1.4.0;
         }
     ",
     path: "wit",
@@ -31,6 +32,7 @@ mod tasks;
 use dockpost::provider::http;
 use exports::dockpost::provider::account::{self, SignedIn};
 use exports::dockpost::provider::mail_files as files;
+use exports::dockpost::provider::mail_recipients::{self as recipients, Addressees};
 use exports::dockpost::provider::mail_store::{
     self as store, Account, Changes, Error, Role, States,
 };
@@ -554,6 +556,38 @@ impl exports::dockpost::provider::mail_attachments::Guest for Graph {
             )
             .collect())
     }
+}
+
+impl recipients::Guest for Graph {
+    fn recipients(account: Account, email: String) -> Result<Option<Addressees>, Error> {
+        let fields = "?$select=toRecipients,ccRecipients,bccRecipients,replyTo";
+        let url = message_url(&account, &email) + fields;
+        let reply = call(http::Method::Get, &url, None)?;
+        if reply.status == 404 {
+            return Ok(None);
+        }
+        let headers: Headers = parse(&ok(reply)?)?;
+        let list = |recipients: Vec<Recipient>| {
+            (recipients.into_iter())
+                .filter_map(Recipient::into_address)
+                .collect()
+        };
+        Ok(Some(Addressees {
+            to: list(headers.to_recipients),
+            cc: list(headers.cc_recipients),
+            bcc: list(headers.bcc_recipients),
+            reply_to: list(headers.reply_to),
+        }))
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Headers {
+    to_recipients: Vec<Recipient>,
+    cc_recipients: Vec<Recipient>,
+    bcc_recipients: Vec<Recipient>,
+    reply_to: Vec<Recipient>,
 }
 
 #[derive(Deserialize)]
