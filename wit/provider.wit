@@ -1,4 +1,4 @@
-package dockpost:provider@1.3.0;
+package dockpost:provider@1.4.0;
 
 /// HTTP on an add-on's behalf, provided by the core. The core allows only the
 /// origin of the account being served, with its credentials attached, and the
@@ -352,6 +352,24 @@ interface mail-files {
     ) -> result<step, error>;
 }
 
+/// Implemented by mail providers that name everyone a message went to. Since 1.4.
+interface mail-recipients {
+    use types.{account, error};
+    use mail-store.{address};
+
+    record addressees {
+        to: list<address>,
+        cc: list<address>,
+        /// Only in messages the user wrote.
+        bcc: list<address>,
+        /// Where the sender wants answers; empty means the sender's own address.
+        reply-to: list<address>,
+    }
+
+    /// The recipients of one email, or `none` if the server no longer has it.
+    recipients: func(account: account, email: string) -> result<option<addressees>, error>;
+}
+
 /// Implemented by calendar providers. They serve occurrences, expanded by the server, within
 /// a window the core names (ADR 5): views never see recurrence rules.
 interface calendar-store {
@@ -548,6 +566,12 @@ world mail-attachments-provider {
 world mail-files-provider {
     include mail-provider;
     export mail-files;
+}
+
+/// A provider add-on that serves mail and names its recipients. Since 1.4.
+world mail-recipients-provider {
+    include mail-provider;
+    export mail-recipients;
 }
 
 /// A provider add-on that serves calendars.
