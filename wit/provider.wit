@@ -1,4 +1,4 @@
-package dockpost:provider@1.4.0;
+package dockpost:provider@1.5.0;
 
 /// HTTP on an add-on's behalf, provided by the core. The core allows only the
 /// origin of the account being served, with its credentials attached, and the
@@ -370,6 +370,19 @@ interface mail-recipients {
     recipients: func(account: account, email: string) -> result<option<addressees>, error>;
 }
 
+/// Implemented by mail providers that hand out an email's headers. Since 1.5.
+interface mail-headers {
+    use types.{account, error};
+
+    /// The email's headers with these names, whatever their case, as name and raw value, still
+    /// folded and encoded. Missing ones are left out; empty if the server no longer has it.
+    headers: func(
+        account: account,
+        email: string,
+        names: list<string>,
+    ) -> result<list<tuple<string, string>>, error>;
+}
+
 /// Implemented by calendar providers. They serve occurrences, expanded by the server, within
 /// a window the core names (ADR 5): views never see recurrence rules.
 interface calendar-store {
@@ -572,6 +585,12 @@ world mail-files-provider {
 world mail-recipients-provider {
     include mail-provider;
     export mail-recipients;
+}
+
+/// A provider add-on that serves mail and hands out its headers. Since 1.5.
+world mail-headers-provider {
+    include mail-provider;
+    export mail-headers;
 }
 
 /// A provider add-on that serves calendars.
