@@ -14,11 +14,12 @@ wit_bindgen::generate!({
     inline: "
         package dockpost:graph;
         world graph {
-            include dockpost:provider/groupware-provider@1.4.0;
-            export dockpost:provider/mail-html@1.4.0;
-            export dockpost:provider/mail-attachments@1.4.0;
-            export dockpost:provider/mail-files@1.4.0;
-            export dockpost:provider/mail-recipients@1.4.0;
+            include dockpost:provider/groupware-provider@1.5.0;
+            export dockpost:provider/mail-html@1.5.0;
+            export dockpost:provider/mail-attachments@1.5.0;
+            export dockpost:provider/mail-files@1.5.0;
+            export dockpost:provider/mail-recipients@1.5.0;
+            export dockpost:provider/mail-headers@1.5.0;
         }
     ",
     path: "wit",
@@ -32,6 +33,7 @@ mod tasks;
 use dockpost::provider::http;
 use exports::dockpost::provider::account::{self, SignedIn};
 use exports::dockpost::provider::mail_files as files;
+use exports::dockpost::provider::mail_headers as headers;
 use exports::dockpost::provider::mail_recipients::{self as recipients, Addressees};
 use exports::dockpost::provider::mail_store::{
     self as store, Account, Changes, Error, Role, States,
@@ -579,6 +581,38 @@ impl recipients::Guest for Graph {
             reply_to: list(headers.reply_to),
         }))
     }
+}
+
+impl headers::Guest for Graph {
+    fn headers(
+        account: Account,
+        email: String,
+        names: Vec<String>,
+    ) -> Result<Vec<(String, String)>, Error> {
+        let url = message_url(&account, &email) + "?$select=internetMessageHeaders";
+        let reply = call(http::Method::Get, &url, None)?;
+        if reply.status == 404 {
+            return Ok(Vec::new());
+        }
+        let message: RawHeaders = parse(&ok(reply)?)?;
+        Ok((message.internet_message_headers.into_iter())
+            .filter(|h| names.iter().any(|n| n.eq_ignore_ascii_case(&h.name)))
+            .map(|h| (h.name, h.value))
+            .collect())
+    }
+}
+
+/// Graph leaves the headers out of messages the user wrote.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RawHeaders {
+    internet_message_headers: Vec<RawHeader>,
+}
+
+#[derive(Deserialize)]
+struct RawHeader {
+    name: String,
+    value: String,
 }
 
 #[derive(Default, Deserialize)]
