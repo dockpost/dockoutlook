@@ -595,10 +595,7 @@ impl headers::Guest for Graph {
             return Ok(Vec::new());
         }
         let message: RawHeaders = parse(&ok(reply)?)?;
-        Ok((message.internet_message_headers.into_iter())
-            .filter(|h| names.iter().any(|n| n.eq_ignore_ascii_case(&h.name)))
-            .map(|h| (h.name, h.value))
-            .collect())
+        Ok(message.named(&names))
     }
 }
 
@@ -607,6 +604,15 @@ impl headers::Guest for Graph {
 #[serde(rename_all = "camelCase", default)]
 struct RawHeaders {
     internet_message_headers: Vec<RawHeader>,
+}
+
+impl RawHeaders {
+    fn named(self, names: &[String]) -> Vec<(String, String)> {
+        (self.internet_message_headers.into_iter())
+            .filter(|h| names.iter().any(|n| n.eq_ignore_ascii_case(&h.name)))
+            .map(|h| (h.name, h.value))
+            .collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -952,4 +958,28 @@ struct WithBody {
 struct Body {
     content_type: String,
     content: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_headers_asked_for_come_back() {
+        let message: RawHeaders = serde_json::from_value(serde_json::json!({
+            "internetMessageHeaders": [
+                { "name": "Received", "value": "from mx.example.org" },
+                { "name": "list-unsubscribe", "value": "<https://example.org/u>" }
+            ]
+        }))
+        .unwrap();
+
+        let found = message.named(&["List-Unsubscribe".to_owned()]);
+
+        let expected = ("list-unsubscribe", "<https://example.org/u>");
+        assert_eq!(found, [(expected.0.to_owned(), expected.1.to_owned())]);
+        // A message the user wrote has none.
+        let sent: RawHeaders = serde_json::from_str("{}").unwrap();
+        assert!(sent.internet_message_headers.is_empty());
+    }
 }
