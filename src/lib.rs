@@ -14,15 +14,17 @@ wit_bindgen::generate!({
     inline: "
         package dockpost:graph;
         world graph {
-            include dockpost:provider/groupware-provider@1.7.0;
-            export dockpost:provider/mail-html@1.7.0;
-            export dockpost:provider/mail-attachments@1.7.0;
-            export dockpost:provider/mail-files@1.7.0;
-            export dockpost:provider/mail-recipients@1.7.0;
-            export dockpost:provider/mail-headers@1.7.0;
-            export dockpost:provider/mail-bodies@1.7.0;
-            export dockpost:provider/mail-search@1.7.0;
-            export dockpost:provider/mail-embedded@1.7.0;
+            include dockpost:provider/groupware-provider@1.8.0;
+            export dockpost:provider/mail-html@1.8.0;
+            export dockpost:provider/mail-attachments@1.8.0;
+            export dockpost:provider/mail-files@1.8.0;
+            export dockpost:provider/mail-recipients@1.8.0;
+            export dockpost:provider/mail-headers@1.8.0;
+            export dockpost:provider/mail-bodies@1.8.0;
+            export dockpost:provider/mail-search@1.8.0;
+            export dockpost:provider/mail-embedded@1.8.0;
+            export dockpost:provider/mail-folders@1.8.0;
+            export dockpost:provider/mail-rules@1.8.0;
         }
     ",
     path: "wit",
@@ -31,6 +33,7 @@ wit_bindgen::generate!({
 });
 
 mod calendar;
+mod rules;
 mod tasks;
 
 use dockpost::provider::http;
@@ -543,6 +546,49 @@ fn discard(account: &Account, email: Option<&str>) -> Result<(), Error> {
         ok(reply)?;
     }
     Ok(())
+}
+
+fn folder_url(account: &Account, folder: &str) -> String {
+    format!("{}/me/mailFolders/{}", account.server, encode(folder))
+}
+
+impl exports::dockpost::provider::mail_folders::Guest for Graph {
+    fn create(account: Account, name: String, parent: Option<String>) -> Result<String, Error> {
+        let url = match parent {
+            Some(parent) => folder_url(&account, &parent) + "/childFolders",
+            None => format!("{}/me/mailFolders", account.server),
+        };
+        let new = json!({ "displayName": name });
+        let created: Created = parse(&ok(call(http::Method::Post, &url, Some(new))?)?)?;
+        Ok(created.id)
+    }
+
+    fn rename(account: Account, mailbox: String, name: String) -> Result<(), Error> {
+        let url = folder_url(&account, &mailbox);
+        let change = json!({ "displayName": name });
+        ok(call(http::Method::Patch, &url, Some(change))?).map(drop)
+    }
+
+    fn reparent(
+        account: Account,
+        mailbox: String,
+        parent: Option<String>,
+    ) -> Result<String, Error> {
+        let url = folder_url(&account, &mailbox) + "/move";
+        let target = parent.as_deref().unwrap_or("msgfolderroot");
+        let target = json!({ "destinationId": target });
+        let moved: Created = parse(&ok(call(http::Method::Post, &url, Some(target))?)?)?;
+        Ok(moved.id)
+    }
+
+    fn remove(account: Account, mailbox: String) -> Result<(), Error> {
+        let url = folder_url(&account, &mailbox) + "/permanentDelete";
+        let reply = call(http::Method::Post, &url, None)?;
+        if reply.status != 404 {
+            ok(reply)?;
+        }
+        Ok(())
+    }
 }
 
 impl exports::dockpost::provider::mail_attachments::Guest for Graph {
