@@ -4,7 +4,7 @@
 //!
 //! The account's `server` is the API root, such as `https://graph.microsoft.com/v1.0`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -14,12 +14,14 @@ wit_bindgen::generate!({
     inline: "
         package dockpost:graph;
         world graph {
-            include dockpost:provider/groupware-provider@1.5.0;
-            export dockpost:provider/mail-html@1.5.0;
-            export dockpost:provider/mail-attachments@1.5.0;
-            export dockpost:provider/mail-files@1.5.0;
-            export dockpost:provider/mail-recipients@1.5.0;
-            export dockpost:provider/mail-headers@1.5.0;
+            include dockpost:provider/groupware-provider@1.6.0;
+            export dockpost:provider/mail-html@1.6.0;
+            export dockpost:provider/mail-attachments@1.6.0;
+            export dockpost:provider/mail-files@1.6.0;
+            export dockpost:provider/mail-recipients@1.6.0;
+            export dockpost:provider/mail-headers@1.6.0;
+            export dockpost:provider/mail-bodies@1.6.0;
+            export dockpost:provider/mail-search@1.6.0;
         }
     ",
     path: "wit",
@@ -41,7 +43,7 @@ use exports::dockpost::provider::mail_store::{
 
 struct Graph;
 
-/// How far back the first sync of a folder reaches.
+/// How far back a folder is synced first; once every folder is, the older messages follow.
 const INITIAL_DAYS: i64 = 90;
 
 /// Changed emails gathered before a sync round ends; the core asks for the rest.
@@ -50,6 +52,11 @@ const ROUND: usize = 500;
 /// Starts the emails state. A state without it is from before changed messages were completed
 /// (version 0.4.0): the first sync then replaces the emails that lost their subject and date.
 const STATE_VERSION: &str = "2:";
+
+/// Older messages gathered before a round ends, and per page: a round starts with a request
+/// or more for every folder, so it should bring many.
+const OLDER_ROUND: usize = 2000;
+const OLDER_PAGE: &str = "odata.maxpagesize=200";
 
 /// Messages fetched in one batch: Graph serves four requests per mailbox at a time.
 const BATCH: usize = 4;
@@ -94,22 +101,44 @@ impl account::Guest for Graph {
     }
 }
 
+/// The emails state behind [`STATE_VERSION`].
+#[derive(Default, Serialize, Deserialize)]
+struct Links {
+    /// Each folder's next delta link, by folder ID.
+    #[serde(flatten)]
+    changes: BTreeMap<String, String>,
+    /// The folders whose link still covers only [`INITIAL_DAYS`], once their delta over all
+    /// messages has begun: that delta's next link. It replaces the other when it is through.
+    #[serde(rename = "/older", default)]
+    older: BTreeMap<String, String>,
+    /// The folders whose link covers all their messages.
+    #[serde(rename = "/whole", default)]
+    whole: BTreeSet<String>,
+}
+
 impl store::Guest for Graph {
     /// Lists every folder, then follows each folder's message delta from where the last
-    /// round stopped. The emails state maps folder IDs to their next delta link.
+    /// round stopped. When none has news, it goes on with the messages from before the first
+    /// sync's reach.
     fn sync(account: Account, states: States) -> Result<Changes, Error> {
         let base = account.server.as_str();
         let folders = folders(base)?;
         let roles = roles(base)?;
         let ids: HashSet<&str> = folders.iter().map(|f| f.id.as_str()).collect();
-        let known: Option<BTreeMap<String, String>> = states
+        let known: Option<Links> = states
             .emails
             .as_deref()
             .and_then(|state| state.strip_prefix(STATE_VERSION))
             .and_then(|state| serde_json::from_str(state).ok());
         let reset = known.is_none();
         let mut links = known.unwrap_or_default();
-        links.retain(|folder, _| ids.contains(folder.as_str()));
+        links
+            .changes
+            .retain(|folder, _| ids.contains(folder.as_str()));
+        links
+            .older
+            .retain(|folder, _| ids.contains(folder.as_str()));
+        links.whole.retain(|folder| ids.contains(folder.as_str()));
 
         let mut changes = Changes {
             mailboxes_complete: true,
@@ -144,40 +173,41 @@ impl store::Guest for Graph {
         let mut partial = Vec::new();
         'folders: for folder in &folders {
             let mut url = links
+                .changes
                 .get(&folder.id)
                 .cloned()
                 .unwrap_or_else(|| first_delta(base, &folder.id));
             loop {
                 if changes.emails.len() + changes.removed_emails.len() + partial.len() >= ROUND {
-                    links.insert(folder.id.clone(), url);
+                    links.changes.insert(folder.id.clone(), url);
                     changes.more = true;
                     break 'folders;
                 }
                 let reply = call(http::Method::Get, &url, None)?;
                 // The delta link expired: start the folder over.
                 if reply.status == 410 {
+                    links.whole.remove(&folder.id);
                     url = first_delta(base, &folder.id);
                     continue;
                 }
                 let page: Page<Message> = parse(&ok(reply)?)?;
-                for message in page.value {
-                    if message.removed.is_some() {
-                        changes.removed_emails.push(message.id);
-                    } else if message.received_date_time.is_none() {
-                        partial.push(message.id);
-                    } else {
-                        changes.emails.push(message.into_email()?);
-                    }
-                }
+                sort(page.value, &mut changes, &mut partial)?;
                 match (page.next, page.delta) {
                     (Some(next), _) => url = next,
                     (None, Some(delta)) => {
-                        links.insert(folder.id.clone(), delta);
+                        links.changes.insert(folder.id.clone(), delta);
                         break;
                     }
                     (None, None) => return Err(failed("a delta page without a next link")),
                 }
             }
+        }
+        // News goes out first: the user waits for it, not for the older messages.
+        if !changes.more && !folders.iter().all(|f| links.whole.contains(&f.id)) {
+            changes.more = !changes.emails.is_empty();
+        }
+        if !changes.more {
+            older(base, &folders, &mut links, &mut changes, &mut partial)?;
         }
         complete(base, &partial, &mut changes)?;
         let links = serde_json::to_string(&links).map_err(failed)?;
@@ -191,19 +221,7 @@ impl store::Guest for Graph {
         if reply.status == 404 {
             return Ok(None);
         }
-        let message: WithBody = parse(&ok(reply)?)?;
-        let content = Some(message.body.content);
-        Ok(Some(if message.body.content_type == "html" {
-            store::MessageBody {
-                html: content,
-                text: None,
-            }
-        } else {
-            store::MessageBody {
-                html: None,
-                text: content,
-            }
-        }))
+        Ok(Some(parse::<WithBody>(&ok(reply)?)?.into_body()))
     }
 
     /// Flags first: moving gives the message a new ID.
@@ -599,6 +617,76 @@ impl headers::Guest for Graph {
     }
 }
 
+impl WithBody {
+    fn into_body(self) -> store::MessageBody {
+        let content = Some(self.body.content);
+        let (html, text) = match self.body.content_type.as_str() {
+            "html" => (content, None),
+            _ => (None, content),
+        };
+        store::MessageBody { html, text }
+    }
+}
+
+impl exports::dockpost::provider::mail_bodies::Guest for Graph {
+    fn bodies(
+        account: Account,
+        emails: Vec<String>,
+    ) -> Result<Vec<(String, store::MessageBody)>, Error> {
+        let mut bodies = Vec::new();
+        for ids in emails.chunks(BATCH) {
+            let paths = ids.iter().enumerate().map(|(i, id)| {
+                let path = format!("/me/messages/{}?$select=body", encode(id));
+                (i.to_string(), path)
+            });
+            for answer in batch(&account.server, paths)? {
+                let id = answer.id.parse::<usize>().ok().and_then(|i| ids.get(i));
+                let id = id.ok_or_else(|| failed("an answer to no request"))?;
+                if answer.status == 404 {
+                    continue;
+                }
+                let body = ok(Reply {
+                    status: answer.status,
+                    body: answer.body.to_string(),
+                })?;
+                bodies.push((id.clone(), parse::<WithBody>(&body)?.into_body()));
+            }
+        }
+        Ok(bodies)
+    }
+}
+
+impl exports::dockpost::provider::mail_search::Guest for Graph {
+    fn search(
+        account: Account,
+        words: Vec<String>,
+        limit: u32,
+    ) -> Result<Vec<store::Email>, Error> {
+        let query = search_query(&words);
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let page: Page<Message> = get(&format!(
+            "{}/me/messages?$search={}&$select={MESSAGE_FIELDS}&$top={limit}",
+            account.server,
+            encode(&format!("\"{query}\""))
+        ))?;
+        (page.value.into_iter())
+            .take(limit as usize)
+            .map(Message::into_email)
+            .collect()
+    }
+}
+
+/// Words for `$search`, without what its query language gives a meaning: signs such as `:` and
+/// quotes, and the operators, which are in capitals.
+fn search_query(words: &[String]) -> String {
+    let plain = |c: char| if c.is_alphanumeric() { c } else { ' ' };
+    let text: String = words.join(" ").chars().map(plain).collect();
+    let words: Vec<_> = text.split_whitespace().map(str::to_lowercase).collect();
+    words.join(" ")
+}
+
 /// Graph leaves the headers out of messages the user wrote.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -644,6 +732,74 @@ struct GraphAttachment {
 
 fn message_url(account: &Account, email: &str) -> String {
     format!("{}/me/messages/{}", account.server, encode(email))
+}
+
+/// Sorts a delta's messages into what is there, what is gone, and what needs fetching.
+fn sort(
+    messages: Vec<Message>,
+    changes: &mut Changes,
+    partial: &mut Vec<String>,
+) -> Result<(), Error> {
+    for message in messages {
+        if message.removed.is_some() {
+            changes.removed_emails.push(message.id);
+        } else if message.received_date_time.is_none() {
+            partial.push(message.id);
+        } else {
+            changes.emails.push(message.into_email()?);
+        }
+    }
+    Ok(())
+}
+
+/// Goes on with the messages from before the first sync's reach, folder by folder. A delta
+/// with a date filter never reports older ones, so each folder gets a second one without.
+fn older(
+    base: &str,
+    folders: &[Folder],
+    links: &mut Links,
+    changes: &mut Changes,
+    partial: &mut Vec<String>,
+) -> Result<(), Error> {
+    let mut got = 0;
+    for folder in folders {
+        if links.whole.contains(&folder.id) {
+            continue;
+        }
+        let mut url = (links.older.get(&folder.id).cloned()).unwrap_or_else(|| {
+            let folder = encode(&folder.id);
+            format!("{base}/me/mailFolders/{folder}/messages/delta?$select={MESSAGE_FIELDS}")
+        });
+        loop {
+            if got >= OLDER_ROUND {
+                links.older.insert(folder.id.clone(), url);
+                changes.more = true;
+                return Ok(());
+            }
+            let prefer = vec![("prefer".to_owned(), OLDER_PAGE.to_owned())];
+            let reply = call_with(http::Method::Get, &url, prefer, None)?;
+            // The link expired: this folder starts over with the next round.
+            if reply.status == 410 {
+                links.older.remove(&folder.id);
+                changes.more = true;
+                return Ok(());
+            }
+            let page: Page<Message> = parse(&ok(reply)?)?;
+            got += page.value.len();
+            sort(page.value, changes, partial)?;
+            match (page.next, page.delta) {
+                (Some(next), _) => url = next,
+                (None, Some(delta)) => {
+                    links.older.remove(&folder.id);
+                    links.changes.insert(folder.id.clone(), delta);
+                    links.whole.insert(folder.id.clone());
+                    break;
+                }
+                (None, None) => return Err(failed("a delta page without a next link")),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Fetches messages a delta names with only what changed, such as `isRead`.
@@ -758,10 +914,19 @@ struct Reply {
 }
 
 fn call(method: http::Method, url: &str, body: Option<Value>) -> Result<Reply, Error> {
+    call_with(method, url, Vec::new(), body)
+}
+
+fn call_with(
+    method: http::Method,
+    url: &str,
+    headers: Vec<(String, String)>,
+    body: Option<Value>,
+) -> Result<Reply, Error> {
     let request = http::Request {
         method,
         url: url.to_owned(),
-        headers: Vec::new(),
+        headers,
         body: body.map(|b| b.to_string()),
     };
     let response = http::send(&request).map_err(|error| match error {
@@ -963,6 +1128,30 @@ struct Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn searches_for_plain_words() {
+        let words = ["Q1:", "\"report\"", "OR", "Übersicht"].map(str::to_owned);
+        assert_eq!(search_query(&words), "q1 report or übersicht");
+        assert_eq!(search_query(&["*".to_owned()]), "");
+    }
+
+    #[test]
+    fn a_state_from_before_older_messages_keeps_its_links() {
+        let mut links: Links = serde_json::from_str(r#"{"inbox":"https://x/1"}"#).unwrap();
+        assert_eq!(links.changes["inbox"], "https://x/1");
+        assert!(links.older.is_empty() && links.whole.is_empty());
+
+        links.whole.insert("inbox".to_owned());
+        links
+            .older
+            .insert("sent".to_owned(), "https://x/2".to_owned());
+        let kept = serde_json::to_string(&links).unwrap();
+        let links: Links = serde_json::from_str(&kept).unwrap();
+        assert_eq!(links.changes.len(), 1);
+        assert_eq!(links.older["sent"], "https://x/2");
+        assert!(links.whole.contains("inbox"));
+    }
 
     #[test]
     fn only_the_headers_asked_for_come_back() {
