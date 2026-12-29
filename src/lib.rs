@@ -14,14 +14,15 @@ wit_bindgen::generate!({
     inline: "
         package dockpost:graph;
         world graph {
-            include dockpost:provider/groupware-provider@1.6.0;
-            export dockpost:provider/mail-html@1.6.0;
-            export dockpost:provider/mail-attachments@1.6.0;
-            export dockpost:provider/mail-files@1.6.0;
-            export dockpost:provider/mail-recipients@1.6.0;
-            export dockpost:provider/mail-headers@1.6.0;
-            export dockpost:provider/mail-bodies@1.6.0;
-            export dockpost:provider/mail-search@1.6.0;
+            include dockpost:provider/groupware-provider@1.7.0;
+            export dockpost:provider/mail-html@1.7.0;
+            export dockpost:provider/mail-attachments@1.7.0;
+            export dockpost:provider/mail-files@1.7.0;
+            export dockpost:provider/mail-recipients@1.7.0;
+            export dockpost:provider/mail-headers@1.7.0;
+            export dockpost:provider/mail-bodies@1.7.0;
+            export dockpost:provider/mail-search@1.7.0;
+            export dockpost:provider/mail-embedded@1.7.0;
         }
     ",
     path: "wit",
@@ -34,6 +35,8 @@ mod tasks;
 
 use dockpost::provider::http;
 use exports::dockpost::provider::account::{self, SignedIn};
+use exports::dockpost::provider::mail_attachments::Attachment;
+use exports::dockpost::provider::mail_embedded::Image;
 use exports::dockpost::provider::mail_files as files;
 use exports::dockpost::provider::mail_headers as headers;
 use exports::dockpost::provider::mail_recipients::{self as recipients, Addressees};
@@ -543,39 +546,45 @@ fn discard(account: &Account, email: Option<&str>) -> Result<(), Error> {
 }
 
 impl exports::dockpost::provider::mail_attachments::Guest for Graph {
-    /// File attachments only: attached messages and links to cloud files have no bytes to
-    /// download.
-    fn attachments(
-        account: Account,
-        email: String,
-    ) -> Result<Vec<exports::dockpost::provider::mail_attachments::Attachment>, Error> {
+    fn attachments(account: Account, email: String) -> Result<Vec<Attachment>, Error> {
         let url = message_url(&account, &email) + "/attachments";
-        let reply = call(
-            http::Method::Get,
-            &(url.clone() + "?$select=id,name,contentType,size"),
-            None,
-        )?;
-        if reply.status == 404 {
-            return Ok(Vec::new());
+        let files = file_attachments(call(http::Method::Get, &(url.clone() + FILE_FIELDS), None)?)?;
+        Ok(files.into_iter().map(|a| a.into_file(&url)).collect())
+    }
+}
+
+const FILE_FIELDS: &str = "?$select=id,name,contentType,size";
+
+impl exports::dockpost::provider::mail_embedded::Guest for Graph {
+    fn images(account: Account, email: String) -> Result<Vec<Image>, Error> {
+        let url = message_url(&account, &email) + "/attachments";
+        // Only file attachments have a content ID, so its name needs their type.
+        let fields = format!("{url}{FILE_FIELDS},microsoft.graph.fileAttachment/contentId");
+        let mut reply = call(http::Method::Get, &fields, None)?;
+        if reply.status == 400 {
+            // Without a selection all fields come, the files' bytes too.
+            reply = call(http::Method::Get, &url, None)?;
         }
-        let page: Page<GraphAttachment> = parse(&ok(reply)?)?;
-        Ok(page
-            .value
-            .into_iter()
-            .filter(|a| a.kind == "#microsoft.graph.fileAttachment")
-            .map(
-                |a| exports::dockpost::provider::mail_attachments::Attachment {
-                    url: format!("{url}/{}/$value", encode(&a.id)),
-                    id: a.id,
-                    name: a.name,
-                    media_type: a
-                        .content_type
-                        .unwrap_or_else(|| "application/octet-stream".to_owned()),
-                    size: a.size,
-                },
-            )
+        Ok((file_attachments(reply)?.into_iter())
+            .filter_map(|a| {
+                let content_id = a.embedded_as()?;
+                let file = a.into_file(&url);
+                Some(Image { content_id, file })
+            })
             .collect())
     }
+}
+
+/// File attachments only: attached messages and links to cloud files have no bytes to
+/// download.
+fn file_attachments(reply: Reply) -> Result<Vec<GraphAttachment>, Error> {
+    if reply.status == 404 {
+        return Ok(Vec::new());
+    }
+    let page: Page<GraphAttachment> = parse(&ok(reply)?)?;
+    Ok((page.value.into_iter())
+        .filter(|a| a.kind == "#microsoft.graph.fileAttachment")
+        .collect())
 }
 
 impl recipients::Guest for Graph {
@@ -728,6 +737,29 @@ struct GraphAttachment {
     content_type: Option<String>,
     #[serde(default)]
     size: u64,
+    content_id: Option<String>,
+}
+
+impl GraphAttachment {
+    /// The content ID the message's text shows this image by.
+    fn embedded_as(&self) -> Option<String> {
+        let image = (self.content_type.as_deref())
+            .is_some_and(|t| t.to_ascii_lowercase().starts_with("image/"));
+        let id = self.content_id.as_deref()?.trim_matches(['<', '>', ' ']);
+        (image && !id.is_empty()).then(|| id.to_owned())
+    }
+
+    /// `url` is that of the message's attachments.
+    fn into_file(self, url: &str) -> Attachment {
+        Attachment {
+            url: format!("{url}/{}/$value", encode(&self.id)),
+            id: self.id,
+            name: self.name,
+            media_type: (self.content_type)
+                .unwrap_or_else(|| "application/octet-stream".to_owned()),
+            size: self.size,
+        }
+    }
 }
 
 fn message_url(account: &Account, email: &str) -> String {
@@ -1151,6 +1183,26 @@ mod tests {
         assert_eq!(links.changes.len(), 1);
         assert_eq!(links.older["sent"], "https://x/2");
         assert!(links.whole.contains("inbox"));
+    }
+
+    #[test]
+    fn only_images_with_a_content_id_are_embedded() {
+        let body = serde_json::json!({ "value": [
+            { "@odata.type": "#microsoft.graph.fileAttachment", "id": "1", "name": "logo.png",
+              "contentType": "image/png", "size": 4, "contentId": "<logo@example.com>" },
+            { "@odata.type": "#microsoft.graph.fileAttachment", "id": "2", "name": "q1.pdf",
+              "contentType": "application/pdf", "size": 4, "contentId": "q1@example.com" },
+            { "@odata.type": "#microsoft.graph.fileAttachment", "id": "3", "name": "photo.jpg",
+              "contentType": "image/jpeg", "size": 4, "contentId": null },
+            { "@odata.type": "#microsoft.graph.itemAttachment", "id": "4", "name": "Fwd",
+              "contentType": null, "size": 4 }
+        ] })
+        .to_string();
+
+        let files = file_attachments(Reply { status: 200, body }).unwrap();
+
+        let embedded: Vec<_> = files.iter().map(GraphAttachment::embedded_as).collect();
+        assert_eq!(embedded, [Some("logo@example.com".to_owned()), None, None]);
     }
 
     #[test]
