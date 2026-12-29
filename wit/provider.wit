@@ -1,4 +1,4 @@
-package dockpost:provider@1.6.0;
+package dockpost:provider@1.7.0;
 
 /// HTTP on an add-on's behalf, provided by the core. The core allows only the
 /// origin of the account being served, with its credentials attached, and the
@@ -412,6 +412,24 @@ interface mail-search {
     ) -> result<list<email>, error>;
 }
 
+/// Implemented by mail providers that name the images inside a message. Since 1.7. Its HTML
+/// refers to them as `cid:` and their content ID; the core shows them in their place.
+interface mail-embedded {
+    use types.{account, error};
+    use mail-attachments.{attachment};
+
+    record image {
+        /// Without angle brackets, as in `cid:logo@example.com`.
+        content-id: string,
+        /// With the `id` it has in `mail-attachments`, if it is listed there too.
+        file: attachment,
+    }
+
+    /// The images of one email that have a content ID: empty if it has none or the server no
+    /// longer has it.
+    images: func(account: account, email: string) -> result<list<image>, error>;
+}
+
 /// Implemented by calendar providers. They serve occurrences, expanded by the server, within
 /// a window the core names (ADR 5): views never see recurrence rules.
 interface calendar-store {
@@ -632,6 +650,12 @@ world mail-bodies-provider {
 world mail-search-provider {
     include mail-provider;
     export mail-search;
+}
+
+/// A mail provider that names the images inside a message. Since 1.7.
+world mail-embedded-provider {
+    include mail-provider;
+    export mail-embedded;
 }
 
 /// A provider add-on that serves calendars.
