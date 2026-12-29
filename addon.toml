@@ -1,5 +1,5 @@
 id       = "dockpost.graph"
-version  = "0.8.0"
+version  = "0.9.0"
 key      = "RWRtZuvlVrvlvGNoqGd7gfbGBwNwriiML3CuRaXeGEVFcNRLtU1bTzUP"
 provides = ["mail.store", "calendar.store", "tasks.store"]
 # Where Graph has large attachments uploaded: the first as documented, the second for Outlook.com accounts.
@@ -22,6 +22,6 @@ authorization-endpoint = "https://login.microsoftonline.com/consumers/oauth2/v2.
 token-endpoint         = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
 client-id              = "05d9f99d-cf94-4861-82d3-bec4e1ad5762"
 scopes                 = [
-    "User.Read", "Mail.ReadWrite", "Mail.Send", "Calendars.ReadWrite", "Tasks.ReadWrite",
-    "offline_access",
+    "User.Read", "Mail.ReadWrite", "Mail.Send", "MailboxSettings.ReadWrite", "Calendars.ReadWrite",
+    "Tasks.ReadWrite", "offline_access",
 ]

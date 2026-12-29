@@ -1,4 +1,4 @@
-package dockpost:provider@1.7.0;
+package dockpost:provider@1.8.0;
 
 /// HTTP on an add-on's behalf, provided by the core. The core allows only the
 /// origin of the account being served, with its credentials attached, and the
@@ -597,6 +597,62 @@ interface tasks-store {
     remove: func(account: account, list-id: string, task: string) -> result<_, error>;
 }
 
+/// Implemented by mail providers whose folders can be changed. Since 1.8. The core never asks
+/// for it with a folder that has a role. A deleted folder it first moves into the trash.
+interface mail-folders {
+    use types.{account, error};
+
+    /// Creates a folder, inside `parent` or at the top, and returns its ID.
+    create: func(account: account, name: string, parent: option<string>) -> result<string, error>;
+
+    rename: func(account: account, mailbox: string, name: string) -> result<_, error>;
+
+    /// Moves a folder with all it holds into `parent` or to the top, and returns its ID, which
+    /// may be a new one.
+    reparent: func(account: account, mailbox: string, parent: option<string>) -> result<string, error>;
+
+    /// Removes a folder for good, with the emails and folders in it. A missing one is not an
+    /// error.
+    remove: func(account: account, mailbox: string) -> result<_, error>;
+}
+
+/// Implemented by mail providers whose server sorts incoming mail by rules. Since 1.8.
+interface mail-rules {
+    use types.{account, error};
+
+    /// What a rule looks for. Each list that is not empty must have an entry that the email
+    /// contains, in any case. At least one list has entries.
+    record rule {
+        /// Empty for a new rule.
+        id: string,
+        enabled: bool,
+        /// In the sender's name or address.
+        %from: list<string>,
+        /// In the names or addresses of `To` and `Cc`.
+        to: list<string>,
+        subject: list<string>,
+        /// The mailbox the email goes to instead of the inbox.
+        move-to: option<string>,
+        mark-seen: bool,
+    }
+
+    record rules {
+        /// In the order the server tries them; the first that fits is the last.
+        rules: list<rule>,
+        /// The server has other rules too, which cannot be told in these terms. They stay as
+        /// they are.
+        others: bool,
+    }
+
+    all: func(account: account) -> result<rules, error>;
+
+    /// Adds a rule at the end, or changes the one with this ID.
+    save: func(account: account, rule: rule) -> result<_, error>;
+
+    /// A missing rule is not an error.
+    remove: func(account: account, id: string) -> result<_, error>;
+}
+
 /// A provider add-on: it signs accounts in and serves the contracts they offer.
 world account-provider {
     import http;
@@ -656,6 +712,18 @@ world mail-search-provider {
 world mail-embedded-provider {
     include mail-provider;
     export mail-embedded;
+}
+
+/// A mail provider whose folders can be changed. Since 1.8.
+world mail-folders-provider {
+    include mail-provider;
+    export mail-folders;
+}
+
+/// A mail provider whose server sorts incoming mail by rules. Since 1.8.
+world mail-rules-provider {
+    include mail-provider;
+    export mail-rules;
 }
 
 /// A provider add-on that serves calendars.
