@@ -1,4 +1,4 @@
-package dockpost:provider@1.5.0;
+package dockpost:provider@1.6.0;
 
 /// HTTP on an add-on's behalf, provided by the core. The core allows only the
 /// origin of the account being served, with its credentials attached, and the
@@ -383,6 +383,35 @@ interface mail-headers {
     ) -> result<list<tuple<string, string>>, error>;
 }
 
+/// Implemented by mail providers that fetch many bodies at once. Since 1.6. The core keeps
+/// recent messages on the device this way, for reading without a connection and for searching.
+interface mail-bodies {
+    use types.{account, error};
+    use mail-store.{message-body};
+
+    /// The bodies of these emails, 20 at most, each with its email's ID, in any order. Emails
+    /// the server no longer has are left out.
+    bodies: func(
+        account: account,
+        emails: list<string>,
+    ) -> result<list<tuple<string, message-body>>, error>;
+}
+
+/// Implemented by mail providers whose server can search. Since 1.6. The core searches what
+/// is on the device itself and asks here for the rest.
+interface mail-search {
+    use types.{account, error};
+    use mail-store.{email};
+
+    /// The newest emails, `limit` at most, that contain all of these words anywhere: in the
+    /// text, the subject or the people. How a word matches is up to the server.
+    search: func(
+        account: account,
+        words: list<string>,
+        limit: u32,
+    ) -> result<list<email>, error>;
+}
+
 /// Implemented by calendar providers. They serve occurrences, expanded by the server, within
 /// a window the core names (ADR 5): views never see recurrence rules.
 interface calendar-store {
@@ -591,6 +620,18 @@ world mail-recipients-provider {
 world mail-headers-provider {
     include mail-provider;
     export mail-headers;
+}
+
+/// A provider add-on that serves mail and many bodies at once. Since 1.6.
+world mail-bodies-provider {
+    include mail-provider;
+    export mail-bodies;
+}
+
+/// A provider add-on that serves mail and searches it on the server. Since 1.6.
+world mail-search-provider {
+    include mail-provider;
+    export mail-search;
 }
 
 /// A provider add-on that serves calendars.
