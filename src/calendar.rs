@@ -7,103 +7,32 @@ use jiff::tz::TimeZone;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::exports::dockpost::provider::calendar_reminders::{self as rem, Reminders, Synced};
 use crate::exports::dockpost::provider::calendar_store::{
     self as cal, Account, Changes, Details, Error, Scope,
 };
 use crate::{Created, Graph, Page, http};
 use crate::{call, failed, get, ok, parse};
 
-const EVENT_FIELDS: &str =
-    "id,subject,bodyPreview,location,start,end,isAllDay,showAs,seriesMasterId,type";
+const EVENT_FIELDS: &str = "id,subject,bodyPreview,location,start,end,isAllDay,showAs,seriesMasterId,type,\
+     isReminderOn,reminderMinutesBeforeStart";
 
 impl cal::Guest for Graph {
-    /// Fetches every calendar's occurrences in the window each time.
-    // ponytail: no calendarView delta yet; add it when full syncs of large calendars get slow.
-    fn sync(account: Account, _state: Option<String>, window: cal::Span) -> Result<Changes, Error> {
-        let base = account.server.as_str();
-        let calendars: Vec<OutlookCalendar> = pages(&format!(
-            "{base}/me/calendars?$select=id,name,hexColor,isDefaultCalendar,canEdit"
-        ))?;
-        let instant = |ms| Timestamp::from_millisecond(ms).map(|t| crate::encode(&t.to_string()));
-        let (from, to) = (
-            instant(window.start).map_err(failed)?,
-            instant(window.end).map_err(failed)?,
-        );
-        let mut events = Vec::new();
-        for calendar in &calendars {
-            let url = format!(
-                "{base}/me/calendars/{}/calendarView?startDateTime={from}&endDateTime={to}\
-                 &$top=250&$select={EVENT_FIELDS}",
-                crate::encode(&calendar.id)
-            );
-            let found: Vec<OutlookEvent> = pages(&url)?;
-            events.extend(found.into_iter().filter_map(|e| e.into_wit(&calendar.id)));
-        }
-        Ok(Changes {
-            calendars: calendars
-                .into_iter()
-                .map(OutlookCalendar::into_wit)
-                .collect(),
-            events_reset: true,
-            events,
-            removed_events: Vec::new(),
-            state: Some(format!("{}-{}", window.start, window.end)),
-            more: false,
-        })
+    fn sync(account: Account, state: Option<String>, window: cal::Span) -> Result<Changes, Error> {
+        <Graph as rem::Guest>::sync(account, state, window).map(|synced| synced.changes)
     }
 
     fn create(account: Account, details: Details) -> Result<String, Error> {
-        let mut body = fields(&details)?;
-        if let Some(recurrence) = &details.recurrence {
-            body["recurrence"] = pattern(recurrence, &details)?;
-        }
-        let url = format!(
-            "{}/me/calendars/{}/events",
-            account.server,
-            crate::encode(&details.calendar)
-        );
-        let created: Created = parse(&ok(call(http::Method::Post, &url, Some(body))?)?)?;
-        Ok(created.id)
+        <Graph as rem::Guest>::create(account, details, None)
     }
 
-    /// One occurrence becomes an exception; the whole series moves by as much as this
-    /// occurrence did.
     fn update(
         account: Account,
         event: String,
         details: Details,
         scope: Scope,
     ) -> Result<(), Error> {
-        let base = account.server.as_str();
-        let current: OutlookEvent = get(&event_url(base, &event, EVENT_FIELDS))?;
-        let mut details = details;
-        let mut target = event;
-        if let (Scope::Series, Some(master)) = (scope, current.series_master_id.clone()) {
-            let series: OutlookEvent = get(&event_url(base, &master, EVENT_FIELDS))?;
-            let was = current.time().and_then(|t| millis(&t));
-            let now = millis(&details.time);
-            let start = series.time().and_then(|t| millis(&t));
-            if let (Some(was), Some(now), Some(start)) = (was, now, start) {
-                let shifted = start.0 + (now.0 - was.0);
-                details.time = with_millis(&details.time, shifted, shifted + (now.1 - now.0))
-                    .ok_or_else(|| Error::Failed("an event outside the calendar's range".into()))?;
-            }
-            target = master;
-        }
-        let mut patch = fields(&details)?;
-        // The preview is the body cut short: sending it back unchanged would truncate it.
-        if current.body_preview.unwrap_or_default().trim() == details.description.trim() {
-            patch.as_object_mut().map(|p| p.remove("body"));
-        }
-        if let Some(recurrence) = &details.recurrence {
-            patch["recurrence"] = pattern(recurrence, &details)?;
-        }
-        ok(call(
-            http::Method::Patch,
-            &event_url(base, &target, ""),
-            Some(patch),
-        )?)?;
-        Ok(())
+        <Graph as rem::Guest>::update(account, event, details, None, scope)
     }
 
     fn remove(account: Account, event: String, scope: Scope) -> Result<(), Error> {
@@ -125,6 +54,107 @@ impl cal::Guest for Graph {
         if reply.status != 404 {
             ok(reply)?;
         }
+        Ok(())
+    }
+}
+
+impl rem::Guest for Graph {
+    /// Fetches every calendar's occurrences in the window each time.
+    // ponytail: no calendarView delta yet; add it when full syncs of large calendars get slow.
+    fn sync(account: Account, _state: Option<String>, window: cal::Span) -> Result<Synced, Error> {
+        let base = account.server.as_str();
+        let calendars: Vec<OutlookCalendar> = pages(&format!(
+            "{base}/me/calendars?$select=id,name,hexColor,isDefaultCalendar,canEdit"
+        ))?;
+        let instant = |ms| Timestamp::from_millisecond(ms).map(|t| crate::encode(&t.to_string()));
+        let (from, to) = (
+            instant(window.start).map_err(failed)?,
+            instant(window.end).map_err(failed)?,
+        );
+        let mut events = Vec::new();
+        let mut reminders = Vec::new();
+        for calendar in &calendars {
+            let url = format!(
+                "{base}/me/calendars/{}/calendarView?startDateTime={from}&endDateTime={to}\
+                 &$top=250&$select={EVENT_FIELDS}",
+                crate::encode(&calendar.id)
+            );
+            let found: Vec<OutlookEvent> = pages(&url)?;
+            reminders.extend(found.iter().filter_map(OutlookEvent::reminders));
+            events.extend(found.into_iter().filter_map(|e| e.into_wit(&calendar.id)));
+        }
+        let changes = Changes {
+            calendars: calendars
+                .into_iter()
+                .map(OutlookCalendar::into_wit)
+                .collect(),
+            events_reset: true,
+            events,
+            removed_events: Vec::new(),
+            state: Some(format!("{}-{}", window.start, window.end)),
+            more: false,
+        };
+        Ok(Synced { changes, reminders })
+    }
+
+    fn create(
+        account: Account,
+        details: Details,
+        reminders: Option<Vec<u32>>,
+    ) -> Result<String, Error> {
+        let mut body = fields(&details)?;
+        remind(&mut body, reminders.as_deref());
+        if let Some(recurrence) = &details.recurrence {
+            body["recurrence"] = pattern(recurrence, &details)?;
+        }
+        let url = format!(
+            "{}/me/calendars/{}/events",
+            account.server,
+            crate::encode(&details.calendar)
+        );
+        let created: Created = parse(&ok(call(http::Method::Post, &url, Some(body))?)?)?;
+        Ok(created.id)
+    }
+
+    /// One occurrence becomes an exception; the whole series moves by as much as this
+    /// occurrence did.
+    fn update(
+        account: Account,
+        event: String,
+        details: Details,
+        reminders: Option<Vec<u32>>,
+        scope: Scope,
+    ) -> Result<(), Error> {
+        let base = account.server.as_str();
+        let current: OutlookEvent = get(&event_url(base, &event, EVENT_FIELDS))?;
+        let mut details = details;
+        let mut target = event;
+        if let (Scope::Series, Some(master)) = (scope, current.series_master_id.clone()) {
+            let series: OutlookEvent = get(&event_url(base, &master, EVENT_FIELDS))?;
+            let was = current.time().and_then(|t| millis(&t));
+            let now = millis(&details.time);
+            let start = series.time().and_then(|t| millis(&t));
+            if let (Some(was), Some(now), Some(start)) = (was, now, start) {
+                let shifted = start.0 + (now.0 - was.0);
+                details.time = with_millis(&details.time, shifted, shifted + (now.1 - now.0))
+                    .ok_or_else(|| Error::Failed("an event outside the calendar's range".into()))?;
+            }
+            target = master;
+        }
+        let mut patch = fields(&details)?;
+        remind(&mut patch, reminders.as_deref());
+        // The preview is the body cut short: sending it back unchanged would truncate it.
+        if current.body_preview.unwrap_or_default().trim() == details.description.trim() {
+            patch.as_object_mut().map(|p| p.remove("body"));
+        }
+        if let Some(recurrence) = &details.recurrence {
+            patch["recurrence"] = pattern(recurrence, &details)?;
+        }
+        ok(call(
+            http::Method::Patch,
+            &event_url(base, &target, ""),
+            Some(patch),
+        )?)?;
         Ok(())
     }
 }
@@ -187,6 +217,9 @@ struct OutlookEvent {
     is_all_day: bool,
     show_as: Option<String>,
     series_master_id: Option<String>,
+    #[serde(default)]
+    is_reminder_on: bool,
+    reminder_minutes_before_start: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -217,6 +250,17 @@ impl When {
 }
 
 impl OutlookEvent {
+    /// Its reminder; Outlook keeps one at most.
+    fn reminders(&self) -> Option<Reminders> {
+        let minutes = self
+            .reminder_minutes_before_start
+            .filter(|_| self.is_reminder_on)?;
+        Some(Reminders {
+            event: self.id.clone(),
+            minutes: vec![u32::try_from(minutes).ok()?],
+        })
+    }
+
     fn time(&self) -> Option<cal::Time> {
         let (start, end) = (self.start.as_ref()?, self.end.as_ref()?);
         Some(if self.is_all_day {
@@ -289,6 +333,15 @@ fn fields(details: &Details) -> Result<Value, Error> {
         "start": start,
         "end": end,
     }))
+}
+
+/// Adds the reminder to an event's properties, the first of several.
+fn remind(event: &mut Value, reminders: Option<&[u32]>) {
+    let Some(reminders) = reminders else { return };
+    event["isReminderOn"] = json!(!reminders.is_empty());
+    if let Some(minutes) = reminders.first() {
+        event["reminderMinutesBeforeStart"] = json!(minutes);
+    }
 }
 
 /// A simple recurrence as Graph's pattern and range, anchored on the event's first day.

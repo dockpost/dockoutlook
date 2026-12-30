@@ -1,4 +1,4 @@
-package dockpost:provider@1.8.0;
+package dockpost:provider@1.10.0;
 
 /// HTTP on an add-on's behalf, provided by the core. The core allows only the
 /// origin of the account being served, with its credentials attached, and the
@@ -63,6 +63,49 @@ interface database {
 
     /// Runs one statement and returns its rows, at most 10,000 of them.
     query: func(sql: string, params: list<value>) -> result<rows, string>;
+}
+
+/// Connections to the account's own servers that speak something else than HTTP, provided by the
+/// core. Since 1.9. The core connects, encrypts and signs in; the provider speaks the protocol
+/// from there and never sees a password (ADR 21).
+interface connections {
+    /// Bytes `start` up to, not including, `end` of the file at `index`, as in `mail-files`.
+    record range {
+        index: u32,
+        start: u64,
+        end: u64,
+    }
+
+    variant part {
+        bytes(list<u8>),
+        /// A file of the message being sent, as base64 in lines of 76 characters with CRLF
+        /// between them and none at the end. Only within `submit` of `mail-files`.
+        file(range),
+    }
+
+    variant error {
+        /// The server rejected the account's credentials.
+        unauthorized,
+        /// The account has no server for this service, or the core will not sign in there.
+        not-permitted(string),
+        /// The server could not be reached, or the connection broke.
+        failed(string),
+    }
+
+    resource connection {
+        /// What the server sent, as it arrives: waits up to `wait` milliseconds for it. `none`
+        /// if nothing came, an empty list once the server has closed the connection.
+        read: func(wait: u32) -> result<option<list<u8>>, error>;
+        /// Sends these parts, one after the other.
+        write: func(parts: list<part>) -> result<_, error>;
+    }
+
+    /// The account's mail address: what the user signed in with, whatever the servers call them.
+    address: func() -> string;
+
+    /// Connects to the account's server for `service`, `imap` or `smtp`, and signs in. What the
+    /// server can do is the provider's to ask.
+    open: func(service: string) -> result<connection, error>;
 }
 
 /// Implemented by every provider: whom a sign-in belongs to and what it offers.
@@ -273,7 +316,8 @@ interface mail-attachments {
         /// Such as `application/pdf`.
         media-type: string,
         size: u64,
-        /// Where the core downloads it, on the account's origin.
+        /// Where the core downloads it, on the account's origin. Empty if the core has to ask
+        /// `mail-attachment-data` for it.
         url: string,
     }
 
@@ -653,9 +697,72 @@ interface mail-rules {
     remove: func(account: account, id: string) -> result<_, error>;
 }
 
+/// Implemented by mail providers whose attachments have no URL. Since 1.9.
+interface mail-attachment-data {
+    use types.{account, error};
+
+    resource reader {
+        /// The next bytes of the file, some MiB at most; empty at its end.
+        next: func() -> result<list<u8>, error>;
+    }
+
+    /// Reads the attachment with this ID in `mail-attachments` from its start.
+    open: func(account: account, email: string, attachment: string) -> result<reader, error>;
+}
+
+/// Implemented by mail providers whose server tells of new mail over a connection of the
+/// provider. Since 1.9. The core then does not ask for a `push-url`.
+interface mail-watch {
+    use types.{account, error};
+
+    enum news {
+        /// The server has begun to tell. The core syncs, as something may have changed before.
+        listening,
+        /// Something changed.
+        changed,
+        /// Nothing happened for a while.
+        nothing,
+        /// This server cannot tell; the core syncs from time to time.
+        unsupported,
+    }
+
+    /// Waits for news, at most 25 minutes. The core calls it again in the same instance, which
+    /// may keep its connection in between.
+    wait: func(account: account) -> result<news, error>;
+}
+
+/// Implemented by calendar providers whose events have reminders. Since 1.10. The core then
+/// calls these instead of the functions with the same names in `calendar-store`.
+interface calendar-reminders {
+    use types.{account, error};
+    use calendar-store.{changes, details, scope, span};
+
+    /// How many minutes before its start to remind of an event; an all-day one starts at
+    /// midnight where the user is. A server that keeps fewer takes the first ones.
+    record reminders {
+        event: string,
+        minutes: list<u32>,
+    }
+
+    record synced {
+        changes: changes,
+        /// Of the events in `changes`; one that is missing here has no reminders.
+        reminders: list<reminders>,
+    }
+
+    sync: func(account: account, state: option<string>, window: span) -> result<synced, error>;
+
+    /// `none` leaves the reminders to the server's defaults.
+    create: func(account: account, event: details, reminders: option<list<u32>>) -> result<string, error>;
+
+    /// `none` leaves the reminders as they are.
+    update: func(account: account, event: string, details: details, reminders: option<list<u32>>, scope: scope) -> result<_, error>;
+}
+
 /// A provider add-on: it signs accounts in and serves the contracts they offer.
 world account-provider {
     import http;
+    import connections;
     import database;
     export account;
 }
@@ -726,10 +833,28 @@ world mail-rules-provider {
     export mail-rules;
 }
 
+/// A mail provider whose attachments have no URL. Since 1.9.
+world mail-attachment-data-provider {
+    include mail-attachments-provider;
+    export mail-attachment-data;
+}
+
+/// A mail provider that waits for news itself. Since 1.9.
+world mail-watch-provider {
+    include mail-provider;
+    export mail-watch;
+}
+
 /// A provider add-on that serves calendars.
 world calendar-provider {
     include account-provider;
     export calendar-store;
+}
+
+/// A provider add-on that serves calendars with reminders. Since 1.10.
+world calendar-reminders-provider {
+    include calendar-provider;
+    export calendar-reminders;
 }
 
 /// A provider add-on that serves mail and calendars.
