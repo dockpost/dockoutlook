@@ -1,7 +1,7 @@
 # Dockoutlook
 
 The Outlook.com provider of [Dockpost](https://github.com/dockpost/dockpost), the open-source,
-add-on based mail client: mail, calendars and Microsoft To Do tasks of personal Microsoft
+add-on based mail client: mail, calendars with reminders and Microsoft To Do tasks of personal Microsoft
 accounts, through Microsoft Graph.
 
 It is add-on `dockpost.graph`, a WebAssembly component (`wasm32-wasip2`) that implements

@@ -14,17 +14,18 @@ wit_bindgen::generate!({
     inline: "
         package dockpost:graph;
         world graph {
-            include dockpost:provider/groupware-provider@1.8.0;
-            export dockpost:provider/mail-html@1.8.0;
-            export dockpost:provider/mail-attachments@1.8.0;
-            export dockpost:provider/mail-files@1.8.0;
-            export dockpost:provider/mail-recipients@1.8.0;
-            export dockpost:provider/mail-headers@1.8.0;
-            export dockpost:provider/mail-bodies@1.8.0;
-            export dockpost:provider/mail-search@1.8.0;
-            export dockpost:provider/mail-embedded@1.8.0;
-            export dockpost:provider/mail-folders@1.8.0;
-            export dockpost:provider/mail-rules@1.8.0;
+            include dockpost:provider/groupware-provider@1.10.0;
+            export dockpost:provider/mail-html@1.10.0;
+            export dockpost:provider/mail-attachments@1.10.0;
+            export dockpost:provider/mail-files@1.10.0;
+            export dockpost:provider/mail-recipients@1.10.0;
+            export dockpost:provider/mail-headers@1.10.0;
+            export dockpost:provider/mail-bodies@1.10.0;
+            export dockpost:provider/mail-search@1.10.0;
+            export dockpost:provider/mail-embedded@1.10.0;
+            export dockpost:provider/mail-folders@1.10.0;
+            export dockpost:provider/mail-rules@1.10.0;
+            export dockpost:provider/calendar-reminders@1.10.0;
         }
     ",
     path: "wit",
