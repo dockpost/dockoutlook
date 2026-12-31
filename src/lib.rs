@@ -15,21 +15,23 @@ wit_bindgen::generate!({
     inline: "
         package dockpost:graph;
         world graph {
-            include dockpost:provider/groupware-provider@1.12.0;
-            export dockpost:provider/mail-html@1.12.0;
-            export dockpost:provider/mail-attachments@1.12.0;
-            export dockpost:provider/mail-files@1.12.0;
-            export dockpost:provider/mail-recipients@1.12.0;
-            export dockpost:provider/mail-headers@1.12.0;
-            export dockpost:provider/mail-bodies@1.12.0;
-            export dockpost:provider/mail-search@1.12.0;
-            export dockpost:provider/mail-embedded@1.12.0;
-            export dockpost:provider/mail-folders@1.12.0;
-            export dockpost:provider/mail-rules@1.12.0;
-            export dockpost:provider/calendar-reminders@1.12.0;
-            export dockpost:provider/mail-headers-many@1.12.0;
-            export dockpost:provider/contacts-store@1.12.0;
-            export dockpost:provider/mail-watch@1.12.0;
+            include dockpost:provider/groupware-provider@1.13.0;
+            export dockpost:provider/mail-html@1.13.0;
+            export dockpost:provider/mail-attachments@1.13.0;
+            export dockpost:provider/mail-files@1.13.0;
+            export dockpost:provider/mail-recipients@1.13.0;
+            export dockpost:provider/mail-headers@1.13.0;
+            export dockpost:provider/mail-bodies@1.13.0;
+            export dockpost:provider/mail-search@1.13.0;
+            export dockpost:provider/mail-embedded@1.13.0;
+            export dockpost:provider/mail-folders@1.13.0;
+            export dockpost:provider/mail-rules@1.13.0;
+            export dockpost:provider/calendar-reminders@1.13.0;
+            export dockpost:provider/mail-headers-many@1.13.0;
+            export dockpost:provider/contacts-store@1.13.0;
+            export dockpost:provider/mail-watch@1.13.0;
+            export dockpost:provider/mail-find@1.13.0;
+            export dockpost:provider/mail-source@1.13.0;
         }
     ",
     path: "wit",
@@ -48,8 +50,10 @@ use exports::dockpost::provider::account::{self, SignedIn};
 use exports::dockpost::provider::mail_attachments::Attachment;
 use exports::dockpost::provider::mail_embedded::Image;
 use exports::dockpost::provider::mail_files as files;
+use exports::dockpost::provider::mail_find::{self as find, Query};
 use exports::dockpost::provider::mail_headers as headers;
 use exports::dockpost::provider::mail_recipients::{self as recipients, Addressees};
+use exports::dockpost::provider::mail_source::{self as source, Location};
 use exports::dockpost::provider::mail_store::{
     self as store, Account, Changes, Error, Role, States,
 };
@@ -749,19 +753,93 @@ impl exports::dockpost::provider::mail_search::Guest for Graph {
         words: Vec<String>,
         limit: u32,
     ) -> Result<Vec<store::Email>, Error> {
-        let query = search_query(&words);
-        if query.is_empty() {
-            return Ok(Vec::new());
+        match search_query(&words) {
+            query if query.is_empty() => Ok(Vec::new()),
+            query => newest(&account, None, &query, limit),
         }
-        let page: Page<Message> = get(&format!(
-            "{}/me/messages?$search={}&$select={MESSAGE_FIELDS}&$top={limit}",
-            account.server,
-            encode(&format!("\"{query}\""))
-        ))?;
-        (page.value.into_iter())
-            .take(limit as usize)
-            .map(Message::into_email)
-            .collect()
+    }
+}
+
+impl find::Guest for Graph {
+    fn find(account: Account, query: Query, limit: u32) -> Result<Vec<store::Email>, Error> {
+        match find_query(&query) {
+            text if text.is_empty() && query.mailbox.is_none() => Ok(Vec::new()),
+            text => newest(&account, query.mailbox.as_deref(), &text, limit),
+        }
+    }
+}
+
+/// The newest messages of a folder, or of all, that fit the `$search` query, if there is one.
+fn newest(
+    account: &Account,
+    folder: Option<&str>,
+    query: &str,
+    limit: u32,
+) -> Result<Vec<store::Email>, Error> {
+    let folder = folder.map(|id| format!("/mailFolders/{}", encode(id)));
+    // A search comes newest first and takes no order.
+    let which = match query {
+        "" => "$orderby=receivedDateTime%20desc".to_owned(),
+        _ => format!("$search={}", encode(&format!("\"{query}\""))),
+    };
+    let page: Page<Message> = get(&format!(
+        "{}/me{}/messages?{which}&$select={MESSAGE_FIELDS}&$top={limit}",
+        account.server,
+        folder.unwrap_or_default(),
+    ))?;
+    (page.value.into_iter())
+        .take(limit as usize)
+        .map(Message::into_email)
+        .collect()
+}
+
+/// The query in Graph's search language, KQL. The dates are a day wider on both sides, as KQL
+/// knows days only and not whose; the core drops what is too much.
+fn find_query(query: &Query) -> String {
+    let mut all = vec![search_query(&query.words)];
+    for (field, texts) in [
+        ("from", &query.from),
+        ("to", &query.to),
+        ("subject", &query.subject),
+    ] {
+        // Part by part: two values of one property would mean either of them without the AND.
+        // Addresses stay whole.
+        let plain = |c: char| c.is_alphanumeric() || (field != "subject" && "@.-_".contains(c));
+        let words = texts.iter().flat_map(|t| t.split(|c| !plain(c)));
+        all.extend(words.filter(|w| !w.is_empty()).map(|w| {
+            let w = w.to_lowercase();
+            match field {
+                "to" => format!("(to:{w} OR cc:{w})"),
+                _ => format!("{field}:{w}"),
+            }
+        }));
+    }
+    let day = |ms: i64, days: i64| {
+        let at = jiff::Timestamp::from_millisecond(ms.saturating_add(days * 86_400_000)).ok()?;
+        Some(at.strftime("%Y-%m-%d").to_string())
+    };
+    if let Some(day) = query.since.and_then(|ms| day(ms, -1)) {
+        all.push(format!("received>={day}"));
+    }
+    if let Some(day) = query.before.and_then(|ms| day(ms, 1)) {
+        all.push(format!("received<={day}"));
+    }
+    if query.has_attachment {
+        all.push("hasAttachments:true".to_owned());
+    }
+    all.retain(|part| !part.is_empty());
+    all.join(" AND ")
+}
+
+impl source::Guest for Graph {
+    fn source(account: Account, email: String) -> Result<Option<Location>, Error> {
+        let url = message_url(&account, &email);
+        let there = call(http::Method::Get, &(url.clone() + "?$select=id"), None)?;
+        if there.status == 404 {
+            return Ok(None);
+        }
+        ok(there)?;
+        Ok(Some(Location::Url(url + "/$value")))
     }
 }
 
@@ -1244,6 +1322,38 @@ mod tests {
         let words = ["Q1:", "\"report\"", "OR", "Übersicht"].map(str::to_owned);
         assert_eq!(search_query(&words), "q1 report or übersicht");
         assert_eq!(search_query(&["*".to_owned()]), "");
+    }
+
+    #[test]
+    fn finds_by_every_part_of_the_query() {
+        let text = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect();
+        let mut query = Query {
+            words: text(&["budget", "2026"]),
+            from: text(&["Maria Lopez"]),
+            to: text(&["jane@example.com"]),
+            subject: text(&["\"plan\" OR"]),
+            mailbox: None,
+            since: Some(1_790_812_800_000),
+            before: Some(1_793_491_200_000),
+            has_attachment: true,
+        };
+        assert_eq!(
+            find_query(&query),
+            "budget 2026 AND from:maria AND from:lopez AND \
+             (to:jane@example.com OR cc:jane@example.com) AND subject:plan AND subject:or \
+             AND received>=2026-09-30 AND received<=2026-11-02 AND hasAttachments:true"
+        );
+        query = Query {
+            words: Vec::new(),
+            from: Vec::new(),
+            to: Vec::new(),
+            subject: Vec::new(),
+            since: None,
+            before: None,
+            has_attachment: false,
+            ..query
+        };
+        assert_eq!(find_query(&query), "");
     }
 
     #[test]

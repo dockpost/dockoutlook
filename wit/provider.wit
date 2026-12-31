@@ -1,4 +1,4 @@
-package dockpost:provider@1.12.0;
+package dockpost:provider@1.13.0;
 
 /// HTTP on an add-on's behalf, provided by the core. The core allows only the
 /// origin of the account being served, with its credentials attached, and the
@@ -477,6 +477,51 @@ interface mail-search {
     ) -> result<list<email>, error>;
 }
 
+/// Implemented by mail providers whose server can search by more than words. Since 1.13. The core
+/// asks `mail-search` instead where only words are given and this is missing.
+interface mail-find {
+    use types.{account, error};
+    use mail-store.{email};
+
+    /// An email fits if it meets all of it.
+    record query {
+        /// Anywhere in the email, as in `mail-search`.
+        words: list<string>,
+        /// Each in a sender's name or address.
+        %from: list<string>,
+        /// Each in the name or address of someone it went to.
+        to: list<string>,
+        /// Each in the subject.
+        subject: list<string>,
+        /// In this folder.
+        mailbox: option<string>,
+        /// Received at or after this, in milliseconds since the Unix epoch.
+        since: option<s64>,
+        /// Received before this.
+        before: option<s64>,
+        /// Only emails with attachments.
+        has-attachment: bool,
+    }
+
+    /// The newest emails that fit, `limit` at most. A server that cannot tell one of these apart
+    /// may return more than fits: the core drops what it can see does not.
+    find: func(account: account, query: query, limit: u32) -> result<list<email>, error>;
+}
+
+/// Implemented by mail providers that hand out a message as it was sent. Since 1.13.
+interface mail-source {
+    use types.{account, error};
+
+    variant location {
+        /// Where the core downloads it, as in `mail-attachments`.
+        url(string),
+        data(list<u8>),
+    }
+
+    /// The whole message with all its headers (RFC 5322); `none` if the server no longer has it.
+    source: func(account: account, email: string) -> result<option<location>, error>;
+}
+
 /// Implemented by mail providers that name the images inside a message. Since 1.7. Its HTML
 /// refers to them as `cid:` and their content ID; the core shows them in their place.
 interface mail-embedded {
@@ -948,6 +993,18 @@ world mail-bodies-provider {
 world mail-search-provider {
     include mail-provider;
     export mail-search;
+}
+
+/// A mail provider that searches by sender, date and the like. Since 1.13.
+world mail-find-provider {
+    include mail-provider;
+    export mail-find;
+}
+
+/// A mail provider that hands out a message as it was sent. Since 1.13.
+world mail-source-provider {
+    include mail-provider;
+    export mail-source;
 }
 
 /// A mail provider that names the images inside a message. Since 1.7.
