@@ -1,5 +1,5 @@
-//! The Microsoft Graph provider. It serves `mail.store`, `calendar.store` and `tasks.store` for Outlook.com accounts from
-//! the Graph REST API, compiles to a WebAssembly component (`wasm32-wasip2`) like the
+//! The Microsoft Graph provider. It serves mail, calendars, tasks and contacts of Outlook.com
+//! accounts from the Graph REST API, compiles to a WebAssembly component (`wasm32-wasip2`) like the
 //! JMAP provider, and reaches Graph only through the core's `http` interface.
 //!
 //! The account's `server` is the API root, such as `https://graph.microsoft.com/v1.0`.
@@ -14,18 +14,20 @@ wit_bindgen::generate!({
     inline: "
         package dockpost:graph;
         world graph {
-            include dockpost:provider/groupware-provider@1.10.0;
-            export dockpost:provider/mail-html@1.10.0;
-            export dockpost:provider/mail-attachments@1.10.0;
-            export dockpost:provider/mail-files@1.10.0;
-            export dockpost:provider/mail-recipients@1.10.0;
-            export dockpost:provider/mail-headers@1.10.0;
-            export dockpost:provider/mail-bodies@1.10.0;
-            export dockpost:provider/mail-search@1.10.0;
-            export dockpost:provider/mail-embedded@1.10.0;
-            export dockpost:provider/mail-folders@1.10.0;
-            export dockpost:provider/mail-rules@1.10.0;
-            export dockpost:provider/calendar-reminders@1.10.0;
+            include dockpost:provider/groupware-provider@1.11.0;
+            export dockpost:provider/mail-html@1.11.0;
+            export dockpost:provider/mail-attachments@1.11.0;
+            export dockpost:provider/mail-files@1.11.0;
+            export dockpost:provider/mail-recipients@1.11.0;
+            export dockpost:provider/mail-headers@1.11.0;
+            export dockpost:provider/mail-bodies@1.11.0;
+            export dockpost:provider/mail-search@1.11.0;
+            export dockpost:provider/mail-embedded@1.11.0;
+            export dockpost:provider/mail-folders@1.11.0;
+            export dockpost:provider/mail-rules@1.11.0;
+            export dockpost:provider/calendar-reminders@1.11.0;
+            export dockpost:provider/mail-headers-many@1.11.0;
+            export dockpost:provider/contacts-store@1.11.0;
         }
     ",
     path: "wit",
@@ -34,6 +36,7 @@ wit_bindgen::generate!({
 });
 
 mod calendar;
+mod contacts;
 mod rules;
 mod tasks;
 
@@ -93,6 +96,8 @@ impl account::Guest for Graph {
             Error::Unreachable(reason) => account::Error::Unreachable(reason),
             Error::Failed(reason) => account::Error::Failed(reason),
         })?;
+        let mut contracts = vec!["mail.store", "calendar.store", "tasks.store"];
+        contracts.extend(contacts::allowed(base).then_some("contacts.store"));
         Ok(SignedIn {
             remote_id: me.id,
             name: me
@@ -101,9 +106,7 @@ impl account::Guest for Graph {
                 .or(me.display_name)
                 .unwrap_or_default(),
             server: base.to_owned(),
-            contracts: ["mail.store", "calendar.store", "tasks.store"]
-                .map(str::to_owned)
-                .to_vec(),
+            contracts: contracts.into_iter().map(str::to_owned).collect(),
         })
     }
 }
@@ -689,27 +692,52 @@ impl exports::dockpost::provider::mail_bodies::Guest for Graph {
         account: Account,
         emails: Vec<String>,
     ) -> Result<Vec<(String, store::MessageBody)>, Error> {
-        let mut bodies = Vec::new();
-        for ids in emails.chunks(BATCH) {
-            let paths = ids.iter().enumerate().map(|(i, id)| {
-                let path = format!("/me/messages/{}?$select=body", encode(id));
-                (i.to_string(), path)
-            });
-            for answer in batch(&account.server, paths)? {
-                let id = answer.id.parse::<usize>().ok().and_then(|i| ids.get(i));
-                let id = id.ok_or_else(|| failed("an answer to no request"))?;
-                if answer.status == 404 {
-                    continue;
-                }
-                let body = ok(Reply {
-                    status: answer.status,
-                    body: answer.body.to_string(),
-                })?;
-                bodies.push((id.clone(), parse::<WithBody>(&body)?.into_body()));
-            }
-        }
-        Ok(bodies)
+        let bodies = of_each::<WithBody>(&account, &emails, "body")?;
+        let bodies = bodies.into_iter().map(|(id, body)| (id, body.into_body()));
+        Ok(bodies.collect())
     }
+}
+
+type NamedHeaders = Vec<(String, String)>;
+
+impl exports::dockpost::provider::mail_headers_many::Guest for Graph {
+    fn headers(
+        account: Account,
+        emails: Vec<String>,
+        names: Vec<String>,
+    ) -> Result<Vec<(String, NamedHeaders)>, Error> {
+        let found = of_each::<RawHeaders>(&account, &emails, "internetMessageHeaders")?;
+        let found = found.into_iter().map(|(id, all)| (id, all.named(&names)));
+        Ok(found.collect())
+    }
+}
+
+/// One property of each message, without those that are gone.
+fn of_each<T: DeserializeOwned>(
+    account: &Account,
+    emails: &[String],
+    property: &str,
+) -> Result<Vec<(String, T)>, Error> {
+    let mut found = Vec::new();
+    for ids in emails.chunks(BATCH) {
+        let paths = ids.iter().enumerate().map(|(i, id)| {
+            let path = format!("/me/messages/{}?$select={property}", encode(id));
+            (i.to_string(), path)
+        });
+        for answer in batch(&account.server, paths)? {
+            let id = answer.id.parse::<usize>().ok().and_then(|i| ids.get(i));
+            let id = id.ok_or_else(|| failed("an answer to no request"))?;
+            if answer.status == 404 {
+                continue;
+            }
+            let body = ok(Reply {
+                status: answer.status,
+                body: answer.body.to_string(),
+            })?;
+            found.push((id.clone(), parse(&body)?));
+        }
+    }
+    Ok(found)
 }
 
 impl exports::dockpost::provider::mail_search::Guest for Graph {

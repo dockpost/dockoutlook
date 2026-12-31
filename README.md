@@ -1,8 +1,11 @@
 # Dockoutlook
 
 The Outlook.com provider of [Dockpost](https://github.com/dockpost/dockpost), the open-source,
-add-on based mail client: mail, calendars with reminders and Microsoft To Do tasks of personal Microsoft
-accounts, through Microsoft Graph.
+add-on based mail client: mail, calendars with reminders, Microsoft To Do tasks and contacts of
+personal Microsoft accounts, through Microsoft Graph.
+
+Accounts added before version 0.11.0 show their contacts after signing in again. Outlook keeps three
+postal addresses, one mobile number, and mail addresses without a kind such as "work".
 
 It is add-on `dockpost.graph`, a WebAssembly component (`wasm32-wasip2`) that implements
 Dockpost's provider interface, `dockpost:provider`. Dockpost signs in with its own app

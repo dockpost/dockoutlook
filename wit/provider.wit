@@ -1,4 +1,4 @@
-package dockpost:provider@1.10.0;
+package dockpost:provider@1.11.0;
 
 /// HTTP on an add-on's behalf, provided by the core. The core allows only the
 /// origin of the account being served, with its credentials attached, and the
@@ -106,6 +106,13 @@ interface connections {
     /// Connects to the account's server for `service`, `imap` or `smtp`, and signs in. What the
     /// server can do is the provider's to ask.
     open: func(service: string) -> result<connection, error>;
+}
+
+/// The account's servers besides the one it is named after, provided by the core. Since 1.11. `http`
+/// reaches them with the account's credentials (ADR 24).
+interface servers {
+    /// The URL of the account's server for `service`, `caldav` or `carddav`, if it has one.
+    url: func(service: string) -> option<string>;
 }
 
 /// Implemented by every provider: whom a sign-in belongs to and what it offers.
@@ -427,6 +434,19 @@ interface mail-headers {
     ) -> result<list<tuple<string, string>>, error>;
 }
 
+/// Implemented by mail providers that hand out the headers of many emails at once. Since 1.11.
+interface mail-headers-many {
+    use types.{account, error};
+
+    /// `headers` of `mail-headers` for these emails, 100 at most, each with its email's ID, in any
+    /// order. Emails the server no longer has are left out.
+    headers: func(
+        account: account,
+        emails: list<string>,
+        names: list<string>,
+    ) -> result<list<tuple<string, list<tuple<string, string>>>>, error>;
+}
+
 /// Implemented by mail providers that fetch many bodies at once. Since 1.6. The core keeps
 /// recent messages on the device this way, for reading without a connection and for searching.
 interface mail-bodies {
@@ -641,6 +661,112 @@ interface tasks-store {
     remove: func(account: account, list-id: string, task: string) -> result<_, error>;
 }
 
+/// Implemented by contacts providers. Since 1.11 (ADR 25).
+interface contacts-store {
+    use types.{account, error};
+
+    record address-book {
+        id: string,
+        name: string,
+        /// Where new contacts go unless the user picks another address book.
+        is-default: bool,
+        read-only: bool,
+    }
+
+    enum label {
+        home,
+        work,
+        /// Only for phone numbers.
+        mobile,
+        other,
+    }
+
+    /// An email address or a phone number.
+    record entry {
+        /// The provider's own name for it within the contact, by which a change finds it again;
+        /// empty for a new one.
+        id: string,
+        label: label,
+        value: string,
+    }
+
+    record postal {
+        /// As in `entry`.
+        id: string,
+        /// Never `mobile`.
+        label: label,
+        street: string,
+        postcode: string,
+        town: string,
+        region: string,
+        country: string,
+    }
+
+    /// What a contact says; what it does not say is empty.
+    record person {
+        /// The full name, never empty when saving.
+        name: string,
+        /// Empty if the server knows the full name only.
+        given: string,
+        surname: string,
+        company: string,
+        job-title: string,
+        emails: list<entry>,
+        phones: list<entry>,
+        addresses: list<postal>,
+        /// ISO 8601: `1980-02-29`, or `--02-29` without the year.
+        birthday: string,
+        notes: string,
+    }
+
+    record contact {
+        id: string,
+        book: string,
+        person: person,
+        /// The server keeps more about them than `person` can say.
+        more: bool,
+    }
+
+    record changes {
+        /// The complete set of address books: the core drops every other cached one and its
+        /// contacts.
+        books: list<address-book>,
+        /// The core drops every cached contact before applying `contacts`.
+        contacts-reset: bool,
+        contacts: list<contact>,
+        removed-contacts: list<string>,
+        /// The provider's own sync state, stored by the core; `none` starts over.
+        state: option<string>,
+        /// More changes are waiting: the core calls `sync` again with `state`.
+        more: bool,
+    }
+
+    flags fields {
+        /// `name`, `given` and `surname`.
+        name,
+        company,
+        job-title,
+        emails,
+        phones,
+        addresses,
+        birthday,
+        notes,
+    }
+
+    /// One round of changes since `state`.
+    sync: func(account: account, state: option<string>) -> result<changes, error>;
+
+    /// Creates a contact and returns its ID.
+    create: func(account: account, book: string, person: person) -> result<string, error>;
+
+    /// Changes these fields to what `person` says. Everything else stays as the server has it,
+    /// also what belongs to an entry that stays.
+    update: func(account: account, contact: string, person: person, changed: fields) -> result<_, error>;
+
+    /// Removes a contact. A missing one is not an error.
+    remove: func(account: account, contact: string) -> result<_, error>;
+}
+
 /// Implemented by mail providers whose folders can be changed. Since 1.8. The core never asks
 /// for it with a folder that has a role. A deleted folder it first moves into the trash.
 interface mail-folders {
@@ -763,6 +889,7 @@ interface calendar-reminders {
 world account-provider {
     import http;
     import connections;
+    import servers;
     import database;
     export account;
 }
@@ -801,6 +928,12 @@ world mail-recipients-provider {
 world mail-headers-provider {
     include mail-provider;
     export mail-headers;
+}
+
+/// A provider add-on that serves mail and the headers of many emails at once. Since 1.11.
+world mail-headers-many-provider {
+    include mail-provider;
+    export mail-headers-many;
 }
 
 /// A provider add-on that serves mail and many bodies at once. Since 1.6.
@@ -873,4 +1006,10 @@ world tasks-provider {
 world groupware-provider {
     include mail-and-calendar-provider;
     export tasks-store;
+}
+
+/// A provider add-on that serves contacts. Since 1.11.
+world contacts-provider {
+    include account-provider;
+    export contacts-store;
 }
