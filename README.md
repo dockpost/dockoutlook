@@ -4,6 +4,11 @@ The Outlook.com provider of [Dockpost](https://github.com/dockpost/dockpost), th
 add-on based mail client: mail, calendars with reminders, Microsoft To Do tasks and contacts of
 personal Microsoft accounts, through Microsoft Graph.
 
+New mail shows within seconds: Graph announces it only to servers, so the add-on listens at Outlook's IMAP
+server and then reads over Graph
+([ADR 29](https://github.com/dockpost/dockpost/blob/main/docs/decisions/0029-outlook-accounts-hear-of-mail-over-imap-and-read-it-over-graph.md)).
+Accounts added before version 0.12.0 have this after signing in again; until then Dockpost looks every minute.
+
 Accounts added before version 0.11.0 show their contacts after signing in again. Outlook keeps three
 postal addresses, one mobile number, and mail addresses without a kind such as "work".
 

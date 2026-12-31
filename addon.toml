@@ -1,9 +1,10 @@
 id       = "dockpost.graph"
-version  = "0.11.0"
+version  = "0.12.0"
 key      = "RWRtZuvlVrvlvGNoqGd7gfbGBwNwriiML3CuRaXeGEVFcNRLtU1bTzUP"
-requires = ["dockpost.provider ^1.11"]
+requires = ["dockpost.provider ^1.12"]
 provides = ["mail.store", "calendar.store", "tasks.store", "contacts.store"]
 # Where Graph has large attachments uploaded: the first as documented, the second for Outlook.com accounts.
+# The second also tells of new mail over IMAP.
 network  = ["outlook.office.com", "outlook.office365.com"]
 
 [contributes.account]
@@ -26,3 +27,8 @@ scopes                 = [
     "User.Read", "Mail.ReadWrite", "Mail.Send", "MailboxSettings.ReadWrite", "Calendars.ReadWrite",
     "Tasks.ReadWrite", "Contacts.ReadWrite", "offline_access",
 ]
+
+# Only to hear of new mail, which Graph tells servers alone.
+[contributes.account.oauth.connections.imap]
+server = "imaps://outlook.office365.com"
+scopes = ["https://outlook.office.com/IMAP.AccessAsUser.All"]
