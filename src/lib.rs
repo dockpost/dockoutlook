@@ -1,6 +1,7 @@
 //! The Microsoft Graph provider. It serves mail, calendars, tasks and contacts of Outlook.com
 //! accounts from the Graph REST API, compiles to a WebAssembly component (`wasm32-wasip2`) like the
-//! JMAP provider, and reaches Graph only through the core's `http` interface.
+//! JMAP provider, and reaches Graph only through the core's `http` interface. That there is new mail it
+//! hears over IMAP.
 //!
 //! The account's `server` is the API root, such as `https://graph.microsoft.com/v1.0`.
 
@@ -14,20 +15,21 @@ wit_bindgen::generate!({
     inline: "
         package dockpost:graph;
         world graph {
-            include dockpost:provider/groupware-provider@1.11.0;
-            export dockpost:provider/mail-html@1.11.0;
-            export dockpost:provider/mail-attachments@1.11.0;
-            export dockpost:provider/mail-files@1.11.0;
-            export dockpost:provider/mail-recipients@1.11.0;
-            export dockpost:provider/mail-headers@1.11.0;
-            export dockpost:provider/mail-bodies@1.11.0;
-            export dockpost:provider/mail-search@1.11.0;
-            export dockpost:provider/mail-embedded@1.11.0;
-            export dockpost:provider/mail-folders@1.11.0;
-            export dockpost:provider/mail-rules@1.11.0;
-            export dockpost:provider/calendar-reminders@1.11.0;
-            export dockpost:provider/mail-headers-many@1.11.0;
-            export dockpost:provider/contacts-store@1.11.0;
+            include dockpost:provider/groupware-provider@1.12.0;
+            export dockpost:provider/mail-html@1.12.0;
+            export dockpost:provider/mail-attachments@1.12.0;
+            export dockpost:provider/mail-files@1.12.0;
+            export dockpost:provider/mail-recipients@1.12.0;
+            export dockpost:provider/mail-headers@1.12.0;
+            export dockpost:provider/mail-bodies@1.12.0;
+            export dockpost:provider/mail-search@1.12.0;
+            export dockpost:provider/mail-embedded@1.12.0;
+            export dockpost:provider/mail-folders@1.12.0;
+            export dockpost:provider/mail-rules@1.12.0;
+            export dockpost:provider/calendar-reminders@1.12.0;
+            export dockpost:provider/mail-headers-many@1.12.0;
+            export dockpost:provider/contacts-store@1.12.0;
+            export dockpost:provider/mail-watch@1.12.0;
         }
     ",
     path: "wit",
@@ -39,6 +41,7 @@ mod calendar;
 mod contacts;
 mod rules;
 mod tasks;
+mod watch;
 
 use dockpost::provider::http;
 use exports::dockpost::provider::account::{self, SignedIn};

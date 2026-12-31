@@ -1,4 +1,4 @@
-package dockpost:provider@1.11.0;
+package dockpost:provider@1.12.0;
 
 /// HTTP on an add-on's behalf, provided by the core. The core allows only the
 /// origin of the account being served, with its credentials attached, and the
@@ -104,7 +104,8 @@ interface connections {
     address: func() -> string;
 
     /// Connects to the account's server for `service`, `imap` or `smtp`, and signs in. What the
-    /// server can do is the provider's to ask.
+    /// server can do is the provider's to ask. Since 1.12 also for accounts signed in to in the
+    /// browser, at the servers in the manifest's `connections`, as far as the user agreed.
     open: func(service: string) -> result<connection, error>;
 }
 
@@ -848,7 +849,8 @@ interface mail-watch {
         changed,
         /// Nothing happened for a while.
         nothing,
-        /// This server cannot tell; the core syncs from time to time.
+        /// This server cannot tell, or not now; the core looks for mail every minute, and asks again
+        /// after five.
         unsupported,
     }
 
