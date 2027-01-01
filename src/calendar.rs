@@ -159,7 +159,7 @@ impl rem::Guest for Graph {
     }
 }
 
-fn event_url(base: &str, id: &str, select: &str) -> String {
+pub(crate) fn event_url(base: &str, id: &str, select: &str) -> String {
     let url = format!("{base}/me/events/{}", crate::encode(id));
     if select.is_empty() {
         url
@@ -231,17 +231,17 @@ struct Location {
 /// Graph's `dateTimeTimeZone`: a local time and the zone it is in, UTC unless asked otherwise.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct When {
+pub(crate) struct When {
     date_time: String,
     time_zone: Option<String>,
 }
 
 impl When {
-    fn civil(&self) -> Option<DateTime> {
+    pub(crate) fn civil(&self) -> Option<DateTime> {
         self.date_time.parse().ok()
     }
 
-    fn instant(&self) -> Option<i64> {
+    pub(crate) fn instant(&self) -> Option<i64> {
         let zone = self.time_zone.as_deref().unwrap_or("UTC");
         let tz = TimeZone::get(zone).unwrap_or(TimeZone::UTC);
         let zoned = self.civil()?.to_zoned_datetime(tz).ok()?;

@@ -1,4 +1,4 @@
-package dockpost:provider@1.13.0;
+package dockpost:provider@1.14.0;
 
 /// HTTP on an add-on's behalf, provided by the core. The core allows only the
 /// origin of the account being served, with its credentials attached, and the
@@ -522,6 +522,63 @@ interface mail-source {
     source: func(account: account, email: string) -> result<option<location>, error>;
 }
 
+/// Implemented by mail providers that find the invitation to a meeting in a message (RFC 6047).
+/// Since 1.14.
+interface mail-invitations {
+    use types.{account, error};
+
+    enum answer {
+        accepted,
+        tentative,
+        declined,
+        /// A cancelled meeting is taken out of the calendar, which nobody is told. Only for
+        /// servers that keep the calendar themselves.
+        removed,
+    }
+
+    enum news {
+        unknown,
+        /// The first invitation to this meeting.
+        new,
+        /// The meeting changed since an earlier invitation.
+        changed,
+        /// A later invitation to this meeting replaced this one.
+        outdated,
+    }
+
+    /// What a server knows that puts invitations into the calendar and answers them itself.
+    record served {
+        /// The answer it has, from whichever device.
+        answer: option<answer>,
+        news: news,
+    }
+
+    record invitation {
+        /// The iCalendar object, a `VCALENDAR` with its `METHOD`.
+        data: string,
+        /// Other addresses than the account's own that it can send from.
+        aliases: list<string>,
+        /// `none` if the core is to write answers and keep the calendar.
+        served: option<served>,
+    }
+
+    /// The invitation in one email; `none` if it has none or the server no longer has it.
+    find: func(account: account, email: string) -> result<option<invitation>, error>;
+}
+
+/// Implemented by mail providers that answer invitations. Since 1.14.
+interface mail-answers {
+    use types.{account, error};
+    use mail-store.{outgoing};
+    use mail-invitations.{answer};
+
+    /// Answers the invitation in `email`. If its `served` is set, the server does it and keeps the
+    /// calendar, and `message` and `reply` do not matter. Otherwise this sends `message`, unless one
+    /// with its `message-id` was already sent, with `reply` next to its text, as
+    /// `text/calendar; method=REPLY; charset=utf-8` in a `multipart/alternative`.
+    send: func(account: account, email: string, answer: answer, message: outgoing, reply: string) -> result<_, error>;
+}
+
 /// Implemented by mail providers that name the images inside a message. Since 1.7. Its HTML
 /// refers to them as `cid:` and their content ID; the core shows them in their place.
 interface mail-embedded {
@@ -932,6 +989,23 @@ interface calendar-reminders {
     update: func(account: account, event: string, details: details, reminders: option<list<u32>>, scope: scope) -> result<_, error>;
 }
 
+/// Implemented by calendar providers that keep iCalendar objects as they are. Since 1.14. The core
+/// stores the meetings in it that the user accepts, so that a later change finds them.
+interface calendar-files {
+    use types.{account, error};
+
+    /// The object with this `UID`, from whichever calendar; `none` if there is none.
+    get: func(account: account, uid: string) -> result<option<string>, error>;
+
+    /// Writes the object with this `UID`: where it is, or else into `calendar`. The server must
+    /// not tell anyone; `data` asks for that with `SCHEDULE-AGENT=CLIENT`.
+    put: func(account: account, calendar: string, uid: string, data: string) -> result<_, error>;
+
+    /// Removes the object, also without telling anyone: over CalDAV, with `Schedule-Reply: F`
+    /// (RFC 6638, section 8.1). A missing one is not an error.
+    remove: func(account: account, uid: string) -> result<_, error>;
+}
+
 /// A provider add-on: it signs accounts in and serves the contracts they offer.
 world account-provider {
     import http;
@@ -1007,6 +1081,13 @@ world mail-source-provider {
     export mail-source;
 }
 
+/// A mail provider that finds invitations and answers them. Since 1.14.
+world mail-answers-provider {
+    include mail-provider;
+    export mail-invitations;
+    export mail-answers;
+}
+
 /// A mail provider that names the images inside a message. Since 1.7.
 world mail-embedded-provider {
     include mail-provider;
@@ -1047,6 +1128,12 @@ world calendar-provider {
 world calendar-reminders-provider {
     include calendar-provider;
     export calendar-reminders;
+}
+
+/// A provider add-on that serves calendars and their iCalendar objects. Since 1.14.
+world calendar-files-provider {
+    include calendar-provider;
+    export calendar-files;
 }
 
 /// A provider add-on that serves mail and calendars.
