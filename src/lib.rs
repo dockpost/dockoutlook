@@ -15,25 +15,26 @@ wit_bindgen::generate!({
     inline: "
         package dockpost:graph;
         world graph {
-            include dockpost:provider/groupware-provider@1.14.0;
-            export dockpost:provider/mail-html@1.14.0;
-            export dockpost:provider/mail-attachments@1.14.0;
-            export dockpost:provider/mail-files@1.14.0;
-            export dockpost:provider/mail-recipients@1.14.0;
-            export dockpost:provider/mail-headers@1.14.0;
-            export dockpost:provider/mail-bodies@1.14.0;
-            export dockpost:provider/mail-search@1.14.0;
-            export dockpost:provider/mail-embedded@1.14.0;
-            export dockpost:provider/mail-folders@1.14.0;
-            export dockpost:provider/mail-rules@1.14.0;
-            export dockpost:provider/calendar-reminders@1.14.0;
-            export dockpost:provider/mail-headers-many@1.14.0;
-            export dockpost:provider/contacts-store@1.14.0;
-            export dockpost:provider/mail-watch@1.14.0;
-            export dockpost:provider/mail-find@1.14.0;
-            export dockpost:provider/mail-source@1.14.0;
-            export dockpost:provider/mail-invitations@1.14.0;
-            export dockpost:provider/mail-answers@1.14.0;
+            include dockpost:provider/groupware-provider@1.15.0;
+            export dockpost:provider/mail-html@1.15.0;
+            export dockpost:provider/mail-attachments@1.15.0;
+            export dockpost:provider/mail-files@1.15.0;
+            export dockpost:provider/mail-recipients@1.15.0;
+            export dockpost:provider/mail-headers@1.15.0;
+            export dockpost:provider/mail-bodies@1.15.0;
+            export dockpost:provider/mail-search@1.15.0;
+            export dockpost:provider/mail-embedded@1.15.0;
+            export dockpost:provider/mail-folders@1.15.0;
+            export dockpost:provider/mail-rules@1.15.0;
+            export dockpost:provider/calendar-reminders@1.15.0;
+            export dockpost:provider/calendar-guests@1.15.0;
+            export dockpost:provider/mail-headers-many@1.15.0;
+            export dockpost:provider/contacts-store@1.15.0;
+            export dockpost:provider/mail-watch@1.15.0;
+            export dockpost:provider/mail-find@1.15.0;
+            export dockpost:provider/mail-source@1.15.0;
+            export dockpost:provider/mail-invitations@1.15.0;
+            export dockpost:provider/mail-answers@1.15.0;
         }
     ",
     path: "wit",

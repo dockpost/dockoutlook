@@ -7,7 +7,10 @@ use jiff::tz::TimeZone;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::exports::dockpost::provider::calendar_reminders::{self as rem, Reminders, Synced};
+use crate::exports::dockpost::provider::calendar_guests::{
+    self as gst, Attendee, Invited, Meeting, Person, Response, Synced,
+};
+use crate::exports::dockpost::provider::calendar_reminders::{self as rem, Reminders};
 use crate::exports::dockpost::provider::calendar_store::{
     self as cal, Account, Changes, Details, Error, Scope,
 };
@@ -15,7 +18,7 @@ use crate::{Created, Graph, Page, http};
 use crate::{call, failed, get, ok, parse};
 
 const EVENT_FIELDS: &str = "id,subject,bodyPreview,location,start,end,isAllDay,showAs,seriesMasterId,type,\
-     isReminderOn,reminderMinutesBeforeStart";
+     isReminderOn,reminderMinutesBeforeStart,attendees,organizer,isOrganizer";
 
 impl cal::Guest for Graph {
     fn sync(account: Account, state: Option<String>, window: cal::Span) -> Result<Changes, Error> {
@@ -59,6 +62,38 @@ impl cal::Guest for Graph {
 }
 
 impl rem::Guest for Graph {
+    fn sync(
+        account: Account,
+        state: Option<String>,
+        window: cal::Span,
+    ) -> Result<rem::Synced, Error> {
+        let synced = <Graph as gst::Guest>::sync(account, state, window)?;
+        Ok(rem::Synced {
+            changes: synced.changes,
+            reminders: synced.reminders,
+        })
+    }
+
+    fn create(
+        account: Account,
+        details: Details,
+        reminders: Option<Vec<u32>>,
+    ) -> Result<String, Error> {
+        <Graph as gst::Guest>::create(account, details, reminders, None)
+    }
+
+    fn update(
+        account: Account,
+        event: String,
+        details: Details,
+        reminders: Option<Vec<u32>>,
+        scope: Scope,
+    ) -> Result<(), Error> {
+        <Graph as gst::Guest>::update(account, event, details, reminders, None, scope)
+    }
+}
+
+impl gst::Guest for Graph {
     /// Fetches every calendar's occurrences in the window each time.
     // ponytail: no calendarView delta yet; add it when full syncs of large calendars get slow.
     fn sync(account: Account, _state: Option<String>, window: cal::Span) -> Result<Synced, Error> {
@@ -72,7 +107,7 @@ impl rem::Guest for Graph {
             instant(window.end).map_err(failed)?,
         );
         let mut events = Vec::new();
-        let mut reminders = Vec::new();
+        let (mut reminders, mut meetings) = (Vec::new(), Vec::new());
         for calendar in &calendars {
             let url = format!(
                 "{base}/me/calendars/{}/calendarView?startDateTime={from}&endDateTime={to}\
@@ -81,6 +116,7 @@ impl rem::Guest for Graph {
             );
             let found: Vec<OutlookEvent> = pages(&url)?;
             reminders.extend(found.iter().filter_map(OutlookEvent::reminders));
+            meetings.extend(found.iter().filter_map(OutlookEvent::meeting));
             events.extend(found.into_iter().filter_map(|e| e.into_wit(&calendar.id)));
         }
         let changes = Changes {
@@ -94,15 +130,24 @@ impl rem::Guest for Graph {
             state: Some(format!("{}-{}", window.start, window.end)),
             more: false,
         };
-        Ok(Synced { changes, reminders })
+        Ok(Synced {
+            changes,
+            reminders,
+            meetings,
+            invites: true,
+        })
     }
 
     fn create(
         account: Account,
         details: Details,
         reminders: Option<Vec<u32>>,
+        invited: Option<Invited>,
     ) -> Result<String, Error> {
         let mut body = fields(&details)?;
+        if let Some(invited) = &invited {
+            body["attendees"] = attendees(invited, &[]);
+        }
         remind(&mut body, reminders.as_deref());
         if let Some(recurrence) = &details.recurrence {
             body["recurrence"] = pattern(recurrence, &details)?;
@@ -123,12 +168,15 @@ impl rem::Guest for Graph {
         event: String,
         details: Details,
         reminders: Option<Vec<u32>>,
+        invited: Option<Invited>,
         scope: Scope,
     ) -> Result<(), Error> {
         let base = account.server.as_str();
         let current: OutlookEvent = get(&event_url(base, &event, EVENT_FIELDS))?;
         let mut details = details;
         let mut target = event;
+        let mut before = current.time();
+        let mut guests = current.attendees.clone();
         if let (Scope::Series, Some(master)) = (scope, current.series_master_id.clone()) {
             let series: OutlookEvent = get(&event_url(base, &master, EVENT_FIELDS))?;
             let was = current.time().and_then(|t| millis(&t));
@@ -139,10 +187,37 @@ impl rem::Guest for Graph {
                 details.time = with_millis(&details.time, shifted, shifted + (now.1 - now.0))
                     .ok_or_else(|| Error::Failed("an event outside the calendar's range".into()))?;
             }
+            (before, guests) = (series.time(), series.attendees);
             target = master;
         }
         let mut patch = fields(&details)?;
+        // What stays as it was is left out: Outlook writes to the guests about what it gets.
+        let mut same = |keys: &[&str]| {
+            for key in keys {
+                patch.as_object_mut().map(|p| p.remove(*key));
+            }
+        };
+        if before.as_ref().and_then(millis) == millis(&details.time)
+            && matches!(before, Some(cal::Time::AllDay(_)))
+                == matches!(details.time, cal::Time::AllDay(_))
+        {
+            same(&["start", "end", "isAllDay"]);
+        }
+        if current.subject.as_deref().unwrap_or_default() == details.title {
+            same(&["subject"]);
+        }
+        let place = current.location.as_ref();
+        let place = place.and_then(|l| l.display_name.as_deref());
+        if place.unwrap_or_default() == details.location {
+            same(&["location"]);
+        }
+        if (current.show_as.as_deref() != Some("free")) == details.busy {
+            same(&["showAs"]);
+        }
         remind(&mut patch, reminders.as_deref());
+        if let Some(invited) = &invited {
+            patch["attendees"] = attendees(invited, &guests);
+        }
         // The preview is the body cut short: sending it back unchanged would truncate it.
         if current.body_preview.unwrap_or_default().trim() == details.description.trim() {
             patch.as_object_mut().map(|p| p.remove("body"));
@@ -157,6 +232,34 @@ impl rem::Guest for Graph {
         )?)?;
         Ok(())
     }
+
+    /// Only asked where nobody invites.
+    fn object(_: Account, _: String) -> Result<Option<String>, Error> {
+        Ok(None)
+    }
+}
+
+fn address_of(attendee: &Value) -> Option<String> {
+    let address = attendee["emailAddress"]["address"].as_str()?;
+    Some(address.to_lowercase())
+}
+
+/// The attendees Graph takes. Those who were there stay as they are, such as optional ones.
+fn attendees(invited: &Invited, before: &[Value]) -> Value {
+    let guest = |person: &Person| {
+        let email = person.email.to_lowercase();
+        let known = before
+            .iter()
+            .find(|a| address_of(a).as_ref() == Some(&email));
+        known.cloned().unwrap_or_else(|| {
+            let name = person.name.as_ref().unwrap_or(&person.email);
+            json!({
+                "emailAddress": { "address": person.email, "name": name },
+                "type": "required",
+            })
+        })
+    };
+    invited.guests.iter().map(guest).collect()
 }
 
 pub(crate) fn event_url(base: &str, id: &str, select: &str) -> String {
@@ -220,6 +323,10 @@ struct OutlookEvent {
     #[serde(default)]
     is_reminder_on: bool,
     reminder_minutes_before_start: Option<i64>,
+    #[serde(default)]
+    attendees: Vec<Value>,
+    organizer: Option<Value>,
+    is_organizer: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -258,6 +365,40 @@ impl OutlookEvent {
         Some(Reminders {
             event: self.id.clone(),
             minutes: vec![u32::try_from(minutes).ok()?],
+        })
+    }
+
+    /// Who takes part, if anyone was invited.
+    fn meeting(&self) -> Option<Meeting> {
+        let person = |given: &Value| {
+            let email = address_of(given)?;
+            let name = given["emailAddress"]["name"].as_str();
+            // Graph repeats the address where it knows no name.
+            let name = name.filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(&email));
+            Some(Person {
+                name: name.map(str::to_owned),
+                email,
+            })
+        };
+        let organizer = self.organizer.as_ref().and_then(person);
+        let host = organizer.as_ref().map(|o| o.email.clone());
+        let guests = self.attendees.iter().filter_map(|attendee| {
+            Some(Attendee {
+                person: person(attendee).filter(|p| Some(&p.email) != host.as_ref())?,
+                response: match attendee["status"]["response"].as_str() {
+                    Some("accepted") => Response::Accepted,
+                    Some("tentativelyAccepted") => Response::Tentative,
+                    Some("declined") => Response::Declined,
+                    _ => Response::None,
+                },
+            })
+        });
+        let guests: Vec<Attendee> = guests.collect();
+        (!guests.is_empty()).then(|| Meeting {
+            event: self.id.clone(),
+            organizer,
+            mine: self.is_organizer != Some(false),
+            guests,
         })
     }
 
@@ -406,4 +547,59 @@ fn with_millis(time: &cal::Time, start: i64, end: i64) -> Option<cal::Time> {
             })
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn invited(guests: &[&str]) -> Invited {
+        let person = |email: &str| Person {
+            name: None,
+            email: email.to_owned(),
+        };
+        Invited {
+            organizer: person("jane@example.com"),
+            guests: guests.iter().map(|g| person(g)).collect(),
+        }
+    }
+
+    #[test]
+    fn guests_are_read_with_their_answers_and_written_back_as_they_were() {
+        let guest = |email: &str, kind: &str, response: &str| {
+            json!({ "type": kind, "status": { "response": response, "time": "0001-01-01T00:00:00Z" },
+                "emailAddress": { "name": email, "address": email } })
+        };
+        let event: OutlookEvent = serde_json::from_value(json!({
+            "id": "AAMk", "isOrganizer": true,
+            "organizer": { "emailAddress": { "name": "Jane", "address": "Jane@example.com" } },
+            "attendees": [guest("jane@example.com", "required", "organizer"),
+                guest("Sam@example.com", "optional", "tentativelyAccepted"),
+                guest("alex@example.com", "required", "notResponded")],
+        }))
+        .unwrap();
+        let meeting = event.meeting().unwrap();
+        assert!(meeting.mine && meeting.organizer.unwrap().name.as_deref() == Some("Jane"));
+        let found: Vec<_> = (meeting.guests.iter())
+            .map(|g| (g.person.email.as_str(), g.response))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("sam@example.com", Response::Tentative),
+                ("alex@example.com", Response::None)
+            ]
+        );
+        assert!(meeting.guests[0].person.name.is_none());
+
+        let written = attendees(
+            &invited(&["sam@example.com", "kim@example.com"]),
+            &event.attendees,
+        );
+        assert_eq!(written[0], event.attendees[1]);
+        assert_eq!(written[1]["emailAddress"]["address"], "kim@example.com");
+        assert_eq!(written.as_array().unwrap().len(), 2);
+        let alone: OutlookEvent = serde_json::from_value(json!({ "id": "a" })).unwrap();
+        assert!(alone.meeting().is_none());
+    }
 }

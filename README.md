@@ -1,8 +1,8 @@
 # Dockoutlook
 
 The Outlook.com provider of [Dockpost](https://github.com/dockpost/dockpost), the open-source,
-add-on based mail client: mail, calendars with reminders, Microsoft To Do tasks and contacts of
-personal Microsoft accounts, through Microsoft Graph.
+add-on based mail client: mail, calendars with reminders and guests, Microsoft To Do tasks
+and contacts of personal Microsoft accounts, through Microsoft Graph.
 
 New mail shows within seconds: Graph announces it only to servers, so the add-on listens at Outlook's IMAP
 server and then reads over Graph
