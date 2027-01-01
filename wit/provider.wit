@@ -1,4 +1,4 @@
-package dockpost:provider@1.14.0;
+package dockpost:provider@1.15.0;
 
 /// HTTP on an add-on's behalf, provided by the core. The core allows only the
 /// origin of the account being served, with its credentials attached, and the
@@ -579,6 +579,18 @@ interface mail-answers {
     send: func(account: account, email: string, answer: answer, message: outgoing, reply: string) -> result<_, error>;
 }
 
+/// Implemented by mail providers whose accounts can have a calendar that invites nobody by itself.
+/// Since 1.15.
+interface mail-meetings {
+    use types.{account, error};
+    use mail-store.{outgoing};
+
+    /// Sends `message`, unless one with its `message-id` was already sent, with `calendar` next to
+    /// its text in a `multipart/alternative`, as `text/calendar; charset=utf-8` with the `method`
+    /// that the `METHOD` in it names (RFC 6047).
+    send: func(account: account, message: outgoing, calendar: string) -> result<_, error>;
+}
+
 /// Implemented by mail providers that name the images inside a message. Since 1.7. Its HTML
 /// refers to them as `cid:` and their content ID; the core shows them in their place.
 interface mail-embedded {
@@ -1006,6 +1018,75 @@ interface calendar-files {
     remove: func(account: account, uid: string) -> result<_, error>;
 }
 
+/// Implemented by calendar providers whose events can have guests (ADR 32). Since 1.15. The core calls
+/// this instead of the functions of the same name in `calendar-reminders` and `calendar-store`.
+interface calendar-guests {
+    use types.{account, error};
+    use calendar-store.{changes, details, scope, span};
+    use calendar-reminders.{reminders};
+
+    record person {
+        name: option<string>,
+        email: string,
+    }
+
+    enum response {
+        /// Not yet, or the server cannot tell.
+        none,
+        accepted,
+        tentative,
+        declined,
+    }
+
+    record attendee {
+        person: person,
+        response: response,
+    }
+
+    /// What an event with guests has besides its `event`.
+    record meeting {
+        event: string,
+        organizer: option<person>,
+        /// Whether the user is the organizer.
+        mine: bool,
+        /// Without the organizer.
+        guests: list<attendee>,
+    }
+
+    record synced {
+        changes: changes,
+        /// As in `calendar-reminders`.
+        reminders: list<reminders>,
+        /// Of the events in `changes`; one that is missing here has no guests.
+        meetings: list<meeting>,
+        /// Whether the server tells guests of new, changed and removed events and takes in their
+        /// answers. Otherwise the core does both, with `object`, `calendar-files` and
+        /// `mail-meetings`; an account without these gets no guests.
+        invites: bool,
+    }
+
+    /// Who an event is to have as guests, all of them, and who invites them.
+    record invited {
+        organizer: person,
+        guests: list<person>,
+    }
+
+    sync: func(account: account, state: option<string>, window: span) -> result<synced, error>;
+
+    /// If the server invites, it does so now. Otherwise the guests are stored with
+    /// `SCHEDULE-AGENT=CLIENT`.
+    create: func(account: account, event: details, reminders: option<list<u32>>, invited: option<invited>) -> result<string, error>;
+
+    /// `none` leaves the guests as they are. Otherwise those who stay keep their response, and
+    /// `scope` is the whole series if the event belongs to one. A new time takes every response back.
+    /// `SEQUENCE` goes up only with the time or the recurrence (RFC 5546, section 2.1.4).
+    update: func(account: account, event: string, details: details, reminders: option<list<u32>>, invited: option<invited>, scope: scope) -> result<_, error>;
+
+    /// The iCalendar object an event or an occurrence is in; `none` if it is gone. Only called where
+    /// the server does not invite.
+    object: func(account: account, event: string) -> result<option<string>, error>;
+}
+
 /// A provider add-on: it signs accounts in and serves the contracts they offer.
 world account-provider {
     import http;
@@ -1088,6 +1169,12 @@ world mail-answers-provider {
     export mail-answers;
 }
 
+/// A mail provider that sends invitations to meetings. Since 1.15.
+world mail-meetings-provider {
+    include mail-provider;
+    export mail-meetings;
+}
+
 /// A mail provider that names the images inside a message. Since 1.7.
 world mail-embedded-provider {
     include mail-provider;
@@ -1134,6 +1221,12 @@ world calendar-reminders-provider {
 world calendar-files-provider {
     include calendar-provider;
     export calendar-files;
+}
+
+/// A provider add-on that serves calendars whose events can have guests. Since 1.15.
+world calendar-guests-provider {
+    include calendar-reminders-provider;
+    export calendar-guests;
 }
 
 /// A provider add-on that serves mail and calendars.
