@@ -1,7 +1,7 @@
 id       = "dockpost.graph"
-version  = "0.13.0"
+version  = "0.14.0"
 key      = "RWRtZuvlVrvlvGNoqGd7gfbGBwNwriiML3CuRaXeGEVFcNRLtU1bTzUP"
-requires = ["dockpost.provider ^1.13"]
+requires = ["dockpost.provider ^1.14"]
 provides = ["mail.store", "calendar.store", "tasks.store", "contacts.store"]
 # Where Graph has large attachments uploaded: the first as documented, the second for Outlook.com accounts.
 # The second also tells of new mail over IMAP.
